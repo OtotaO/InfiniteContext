@@ -41,6 +41,39 @@ describe('parseNegation', () => {
     expect(parsed.negatedPhrases).toEqual(['noisy']);
     expect(parsed.positive).toContain('cheap');
   });
+
+  it.each([
+    'why is my server not responding',
+    "why can't I log in",
+    'why does login fail without cookies',
+    "don't forget the meeting with Bob",
+    'not only python but also rust',
+    'module not found',
+    'there is no sound',
+    'api returns no results',
+    "I can't live without coffee",
+    "I don't want to lose data",
+    'the deploy did not succeed',
+    '5 minus 3',
+  ])('does not treat "%s" as an exclusion', query => {
+    expect(parseNegation(query)).toEqual({ positive: query, negatedPhrases: [], hasNegation: false });
+  });
+
+  it.each([
+    ['recipes without cilantro for dinner', 'recipes for dinner', ['cilantro']],
+    ['I don’t like cilantro', 'I', ['cilantro']],
+    ['I do not like cilantro', 'I', ['cilantro']],
+    ['hotels that aren’t noisy', 'hotels that', ['noisy']],
+    ["recipes that don't contain nuts", 'recipes that', ['nuts']],
+    ['Python but not Django', 'Python', ['Django']],
+    ['recipes with no nuts', 'recipes', ['nuts']],
+    ['frameworks without node.js.', 'frameworks', ['node.js']],
+    ['desserts without nuts, eggs, or dairy', 'desserts', ['nuts', 'eggs', 'dairy']],
+    ['notes (excluding drafts)', 'notes', ['drafts']],
+    ['everything except Java', 'everything', ['Java']],
+  ])('parses "%s"', (query, positive, negatedPhrases) => {
+    expect(parseNegation(query)).toEqual({ positive, negatedPhrases, hasNegation: true });
+  });
 });
 
 describe('orthogonalNegation', () => {
@@ -70,6 +103,12 @@ describe('orthogonalNegation', () => {
     expect(result[1]).toBeCloseTo(0, 10);
     expect(result[0]).toBeCloseTo(1, 10);
     expect(result[2]).toBeCloseTo(1, 10);
+  });
+});
+
+describe('orthogonalNegation with unusable vectors', () => {
+  it('ignores vectors of another dimension or with NaN', () => {
+    expect(orthogonalNegation([1, 2, 3], [[1, 0], [NaN, 0, 0]])).toEqual([1, 2, 3]);
   });
 });
 
@@ -106,5 +145,17 @@ describe('buildNegationAwareQueryVector', () => {
     expect(cosine(negationAware, cilantro)).toBeCloseTo(0, 6);
     // ...while staying aligned with the positive concept.
     expect(cosine(negationAware, space.recipes)).toBeGreaterThan(0.9);
+  });
+
+  it('falls back to the plain embedding when the projection leaves next to nothing', async () => {
+    const nearlySame = async (text: string): Promise<Vector> => (text === 'recipes' ? [1, 0.01, 0] : text === 'cilantro' ? [1, 0, 0] : [0.5, 0.5, 0]);
+    expect(await buildNegationAwareQueryVector('recipes without cilantro', nearlySame)).toEqual([0.5, 0.5, 0]);
+    expect(await buildNegationAwareQueryVector('without cilantro', embed)).toEqual(space.cilantro);
+  });
+
+  it('embeds the whole query when negation only describes a problem', async () => {
+    const seen: string[] = [];
+    await buildNegationAwareQueryVector('why is my server not responding', async text => { seen.push(text); return [1]; });
+    expect(seen).toEqual(['why is my server not responding']);
   });
 });

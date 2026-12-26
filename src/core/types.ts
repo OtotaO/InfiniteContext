@@ -93,14 +93,26 @@ export interface MemoryQuery {
 }
 
 export interface MemoryMutationResult {
+  /** Records matched by the query, including any already in the target state. */
   matched: number;
+  /** Records whose content was erased by this call. */
   changed: number;
+  /** Matched records left untouched because they are on legal hold (omitted when none). */
+  held?: number;
+}
+
+export interface MemoryMutationOptions {
+  /** Also erase records whose retention policy is a legal hold. */
+  overrideLegalHold?: boolean;
 }
 
 export interface ChunkSummary {
+  /** Abstraction level; 1 is the shortest, most abstract summary. */
   level: number;
   content: string;
   concepts: string[];
+  /** Set when an LLM summary failed and this level was produced extractively. */
+  fallback?: boolean;
 }
 
 export interface MemoryMetadata {
@@ -238,6 +250,11 @@ export interface BucketConfig {
   domain: string;
   description?: string;
   parentId?: string;
+  /**
+   * The name was inferred from stored content (e.g. a trace label) rather than
+   * chosen by the caller, so it is replaced once that content is erased.
+   */
+  nameIsDerived?: boolean;
 }
 
 /**

@@ -1,264 +1,160 @@
 /**
- * Advanced usage example for InfiniteContext
- * 
- * This example demonstrates the advanced features of InfiniteContext,
- * including error handling, transactions, data integrity, backup and recovery,
- * data portability, and vector index optimization.
+ * Advanced usage example for InfiniteContext: monitoring, backups, export and
+ * import, data integrity and vector index files.
+ *
+ * It needs an OpenAI API key, keeps its data in
+ * ~/.infinite-context-advanced-example, and writes exports and index files to a
+ * temporary directory that it removes at the end.
+ *
+ * Run it with: npm run example:advanced
  */
 
-import { InfiniteContext, StorageTier, IndexType, Chunk } from '../src/index.js';
-import { OpenAI } from 'openai';
+import { promises as fs } from 'fs';
+import os from 'os';
 import path from 'path';
-import fs from 'fs';
+import { InfiniteContext, StorageTier, type Chunk } from '../src/index.js';
+import { openaiClient, runExample } from './setup.js';
 
-// Optional dotenv loading
-try {
-  // Note: You may need to install dotenv: npm install dotenv
-  // @ts-ignore - Ignore the module not found error
-  const dotenv = require('dotenv');
-  dotenv.config();
-  console.log('Loaded environment variables from .env file');
-} catch (error) {
-  console.log('dotenv not installed, skipping .env file loading');
-  console.log('To use .env files, install dotenv: npm install dotenv');
-}
-
-// Create an OpenAI client for embeddings and summarization
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY
-});
+const SAMPLE_TEXTS = [
+  'InfiniteContext gives AI systems a memory that outlives a single conversation.',
+  'Buckets organize information by domain and topic, and can contain other buckets.',
+  'Vector-based retrieval enables semantic search across all stored information.',
+  'Multi-level summarization generates summaries at different levels of abstraction.',
+  'Storage providers keep memories on the local disk or in a cloud service.',
+  'Every stored chunk carries a hash, so that a damaged one can be recognized.',
+  'Backups protect against data loss.',
+  'Exports move memories between systems.',
+];
 
 async function main() {
+  const openai = openaiClient();
+  const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), 'infinite-context-example-'));
+
+  const context = new InfiniteContext({
+    basePath: path.join(os.homedir(), '.infinite-context-advanced-example'),
+    openai,
+    embeddingModel: 'text-embedding-3-small',
+  });
+  context.addMemoryAlertHandler((alert) => {
+    console.log(`[ALERT] ${alert.message}`);
+    context.acknowledgeMemoryAlert(alert.id);
+  });
+
   try {
-    console.log('Initializing InfiniteContext...');
-    
-    // Initialize the system
-    const context = new InfiniteContext({
-      openai,
-      embeddingModel: 'text-embedding-3-small',
-      llmModel: 'gpt-3.5-turbo'
-    });
-    
     await context.initialize({
       enableMemoryMonitoring: true,
       memoryMonitoringConfig: {
         bucketSizeThresholdMB: 100,
         providerCapacityThresholdPercent: 80,
-        monitoringIntervalMs: 60000
-      }
+        monitoringIntervalMs: 60_000,
+      },
     });
-    
-    // Add a memory alert handler
-    context.addMemoryAlertHandler((alert) => {
-      console.log(`[ALERT] ${alert.message}`);
-      console.log(`Details: ${JSON.stringify(alert.details)}`);
-      
-      // Acknowledge the alert
-      context.acknowledgeMemoryAlert(alert.id);
-    });
-    
-    // Create some sample content
-    console.log('Creating sample content...');
-    const sampleTexts = [
-      'InfiniteContext provides virtually unlimited memory for AI systems through distributed storage.',
-      'The system uses a hierarchical bucket system to organize information by domain and topic.',
-      'Vector-based retrieval enables efficient semantic search across all stored information.',
-      'Multi-level summarization automatically generates summaries at different levels of abstraction.',
-      'The tiered storage architecture uses different storage providers from local disk to cloud services.',
-      'Error handling ensures robust operation even in the face of failures.',
-      'Data integrity verification prevents corruption of stored information.',
-      'Backup and recovery protects against data loss.',
-      'Data portability allows for easy migration between systems.',
-      'Vector index optimization ensures efficient retrieval even with large datasets.'
-    ];
-    
-    // Store the sample content
-    const chunks: Chunk[] = [];
-    for (let i = 0; i < sampleTexts.length; i++) {
-      const chunkId = await context.storeContent(sampleTexts[i], {
-        bucketName: 'documentation',
-        bucketDomain: 'features',
-        metadata: {
-          source: 'example',
-          tags: ['documentation', 'features', `feature-${i + 1}`]
-        },
-        preferredTier: StorageTier.LOCAL
-      });
-      
-      // Retrieve the stored chunk
-      const results = await context.retrieveContent(sampleTexts[i], {
-        bucketName: 'documentation',
-        bucketDomain: 'features'
-      });
-      
-      if (results.length > 0) {
-        chunks.push(results[0].chunk);
-      }
-    }
-    
-    console.log(`Stored ${chunks.length} chunks`);
-    
-    // Demonstrate backup and recovery
-    console.log('\n=== Backup and Recovery ===');
-    
-    // Create a backup
-    console.log('Creating backup...');
-    const backup = await context.createBackup({
-      includeVectorStores: true,
-      maxBackups: 5
-    });
-    
-    console.log(`Backup created: ${backup.id}`);
-    console.log(`Backup size: ${(backup.stats.totalSize / 1024).toFixed(2)} KB`);
-    console.log(`Buckets: ${backup.stats.bucketCount}`);
-    console.log(`Chunks: ${backup.stats.chunkCount}`);
-    
-    // List available backups
-    const backups = await context.listBackups();
-    console.log(`Available backups: ${backups.length}`);
-    
-    // Demonstrate data portability
-    console.log('\n=== Data Portability ===');
-    
-    // Create export directory if it doesn't exist
-    const exportDir = path.join(process.cwd(), 'export');
-    if (!fs.existsSync(exportDir)) {
-      fs.mkdirSync(exportDir, { recursive: true });
-    }
-    
-    // Export chunks to different formats
-    console.log('Exporting chunks...');
-    
-    // Export to JSON
-    const jsonExport = await context.exportChunks(chunks, {
-      format: 'json',
-      outputPath: path.join(exportDir, 'data.json'),
-      compress: false,
-      includeEmbeddings: true,
-      includeSummaries: true
-    });
-    
-    console.log(`Exported to JSON: ${jsonExport.path}`);
-    console.log(`Size: ${(jsonExport.size / 1024).toFixed(2)} KB`);
-    
-    // Export to JSONL with compression
-    const jsonlExport = await context.exportChunks(chunks, {
-      format: 'jsonl',
-      outputPath: path.join(exportDir, 'data.jsonl'),
-      compress: true,
-      includeEmbeddings: true,
-      includeSummaries: true
-    });
-    
-    console.log(`Exported to JSONL: ${jsonlExport.path}`);
-    console.log(`Size: ${(jsonlExport.size / 1024).toFixed(2)} KB`);
-    
-    // Export to CSV without embeddings
-    const csvExport = await context.exportChunks(chunks, {
-      format: 'csv',
-      outputPath: path.join(exportDir, 'data.csv'),
-      compress: false,
-      includeEmbeddings: false,
-      includeSummaries: true
-    });
-    
-    console.log(`Exported to CSV: ${csvExport.path}`);
-    console.log(`Size: ${(csvExport.size / 1024).toFixed(2)} KB`);
-    
-    // Import from JSON
-    console.log('Importing chunks...');
-    const importResult = await context.importChunks({
-      inputPath: path.join(exportDir, 'data.json'),
-      bucketName: 'imported',
-      bucketDomain: 'external'
-    });
-    
-    console.log(`Imported ${importResult.succeeded} chunks`);
-    console.log(`Failed: ${importResult.failed}`);
-    console.log(`Skipped: ${importResult.skipped}`);
-    
-    // Demonstrate data integrity
-    console.log('\n=== Data Integrity ===');
-    
-    // Calculate hash for a chunk
-    const chunk = chunks[0];
-    const storedHash = chunk.metadata.hash as string;
-    
-    // Verify chunk integrity
-    console.log('Verifying chunk integrity...');
-    const verificationResult = await context.verifyChunkIntegrity(chunk, storedHash);
-    
-    if (verificationResult.isValid) {
-      console.log('Chunk is valid');
-    } else {
-      console.log(`Chunk integrity issues: ${verificationResult.errors.length}`);
-      
-      // Try to repair the chunk
-      const repairedChunk = await context.repairChunk(chunk, verificationResult);
-      
-      if (repairedChunk) {
-        console.log('Chunk repaired successfully');
-      } else {
-        console.log('Chunk could not be repaired');
-      }
-    }
-    
-    // Demonstrate vector index optimization
-    console.log('\n=== Vector Index Optimization ===');
-    
-    // Get the dimension of the embeddings
-    const dimension = chunks[0].embedding.length;
-    console.log(`Embedding dimension: ${dimension}`);
-    
-    // Get optimal index parameters
-    console.log('Getting optimal index parameters...');
-    const params = await context.getOptimalIndexParams(
-      chunks.length,
-      dimension,
-      1024 * 1024 * 1024 // 1GB memory budget
-    );
-    
-    console.log(`Optimal index type: ${IndexType[params.type]}`);
-    console.log(`Parameters: ${JSON.stringify(params, null, 2)}`);
-    
-    // Estimate memory usage
-    const memoryUsage = await context.estimateIndexMemoryUsage(params, chunks.length);
-    console.log(`Estimated memory usage: ${(memoryUsage / (1024 * 1024)).toFixed(2)} MB`);
-    
-    // Optimize the index
-    console.log('Optimizing index...');
-    const optimizedParams = await context.optimizeIndex(chunks, params, {
-      targetMemoryUsage: 512 * 1024 * 1024, // 512MB
-      maxIndexSize: 1000000
-    });
-    
-    console.log(`Optimized index type: ${IndexType[optimizedParams.type]}`);
-    console.log(`Parameters: ${JSON.stringify(optimizedParams, null, 2)}`);
-    
-    // Create vector indices directory if it doesn't exist
-    const indicesDir = path.join(process.cwd(), 'vector-indices');
-    if (!fs.existsSync(indicesDir)) {
-      fs.mkdirSync(indicesDir, { recursive: true });
-    }
-    
-    // Rebuild the index with optimized parameters
-    console.log('Rebuilding index...');
-    const rebuilt = await context.rebuildIndex(
-      chunks,
-      optimizedParams,
-      path.join(indicesDir, 'optimized.idx')
-    );
-    
-    if (rebuilt) {
-      console.log('Index rebuilt successfully');
-    } else {
-      console.log('Index rebuild failed');
-    }
-    
-    console.log('\nAdvanced usage example completed successfully');
-  } catch (error) {
-    console.error('Error in advanced usage example:', error);
+
+    const chunks = await storeSamples(context);
+    await backUp(context);
+    await exportAndImport(context, chunks, outputDir);
+    await verifyIntegrity(context, chunks[0]);
+    await buildIndex(context, chunks, outputDir);
+  } finally {
+    // Writes the last changes to disk and stops the monitoring.
+    await context.shutdown();
+    await fs.rm(outputDir, { recursive: true, force: true });
   }
+
+  console.log('\n===== Example Complete =====');
 }
 
-main().catch(console.error);
+async function storeSamples(context: InfiniteContext): Promise<Chunk[]> {
+  console.log('=== Storing content ===');
+
+  const ids = new Set<string>();
+  for (const [index, text] of SAMPLE_TEXTS.entries()) {
+    ids.add(
+      await context.storeContent(text, {
+        bucketName: 'documentation',
+        bucketDomain: 'features',
+        metadata: { source: 'example', tags: ['documentation', `feature-${index + 1}`] },
+        preferredTier: StorageTier.LOCAL,
+      })
+    );
+  }
+
+  const chunks = context.listMemories({ domain: 'features' }).chunks.filter((chunk) => ids.has(chunk.id));
+  console.log(`Stored ${chunks.length} chunks`);
+  return chunks;
+}
+
+async function backUp(context: InfiniteContext): Promise<void> {
+  console.log('\n=== Backup ===');
+
+  const backup = await context.createBackup({ maxBackups: 5 });
+  console.log(`Backup created: ${backup.id}`);
+  console.log(`Size: ${(backup.stats.totalSize / 1024).toFixed(2)} KB`);
+  console.log(`Chunks: ${backup.stats.chunkCount} in ${backup.stats.bucketCount} buckets`);
+
+  const backups = await context.listBackups();
+  console.log(`Available backups: ${backups.length}`);
+
+  // To go back to it, replacing everything stored since:
+  // await context.recoverFromBackup({ backupId: backup.id, overwriteExisting: true });
+}
+
+async function exportAndImport(context: InfiniteContext, chunks: Chunk[], outputDir: string): Promise<void> {
+  console.log('\n=== Export and import ===');
+
+  const complete = await context.exportChunks(chunks, {
+    format: 'jsonl',
+    outputPath: path.join(outputDir, 'data.jsonl'),
+    compress: true,
+    includeEmbeddings: true,
+    includeSummaries: true,
+  });
+  console.log(`Exported ${complete.count} chunks to ${complete.path} (${(complete.size / 1024).toFixed(2)} KB)`);
+
+  const readable = await context.exportChunks(chunks, {
+    format: 'csv',
+    outputPath: path.join(outputDir, 'data.csv'),
+    includeEmbeddings: false,
+    includeSummaries: true,
+  });
+  console.log(`Exported ${readable.count} chunks to ${readable.path} (${(readable.size / 1024).toFixed(2)} KB)`);
+
+  // These chunks are still in the store, so importing them again skips them.
+  const result = await context.importChunks({ inputPath: complete.path });
+  console.log(`Imported ${result.succeeded}, failed ${result.failed}, skipped ${result.skipped}`);
+}
+
+async function verifyIntegrity(context: InfiniteContext, chunk: Chunk): Promise<void> {
+  console.log('\n=== Data integrity ===');
+
+  // Storing a chunk records its hash in its metadata.
+  const storedHash = chunk.metadata.hash as string;
+  const intact = await context.verifyChunkIntegrity(chunk, storedHash);
+  console.log(`Stored chunk is valid: ${intact.isValid}`);
+
+  const damaged = { ...chunk, content: `${chunk.content} (changed)` };
+  const result = await context.verifyChunkIntegrity(damaged, storedHash);
+  console.log(`Changed chunk is valid: ${result.isValid}`);
+  for (const error of result.errors) console.log(`  ${error.type}: ${error.message}`);
+
+  // Incomplete metadata can be rebuilt. Changed content cannot: restore a backup.
+  const repaired = await context.repairChunk(damaged, result);
+  console.log(`Changed chunk can be repaired: ${repaired !== null}`);
+}
+
+async function buildIndex(context: InfiniteContext, chunks: Chunk[], outputDir: string): Promise<void> {
+  console.log('\n=== Vector index files ===');
+
+  const dimension = chunks[0].embedding.length;
+  const suggested = await context.getOptimalIndexParams(chunks.length, dimension);
+  const params = await context.optimizeIndex(chunks, suggested, { targetMemoryUsage: 512 * 1024 * 1024 });
+  console.log(`Index type for ${chunks.length} vectors of ${dimension} dimensions: ${params.type}`);
+
+  const memoryUsage = await context.estimateIndexMemoryUsage(params, chunks.length);
+  console.log(`Estimated memory usage: ${(memoryUsage / (1024 * 1024)).toFixed(2)} MB`);
+
+  const rebuilt = await context.rebuildIndex(chunks, params, path.join(outputDir, 'chunks.index.json'));
+  console.log(rebuilt ? 'Index written' : 'The index could not be written');
+}
+
+runExample(main);

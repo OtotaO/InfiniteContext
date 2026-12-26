@@ -28,8 +28,8 @@ Every governed mutation (`deleteMemories`, `redactMemories`) and every `exportMe
 emits an **append-only, signed governance receipt**.
 
 - **Signing**: Ed25519 via Node's built-in `crypto` (no external dependency,
-  Node 18.4+). Each `MemoryManager` instance holds a keypair persisted at
-  `<basePath>/governance/signing-key.pem` (mode `0600`), generated on first run.
+  Node 18.4+). Each store has a keypair persisted under
+  `<basePath>/governance/keys` (mode `0600`), generated on first run.
 - **Canonicalization**: a JCS-style, key-sorted serialization so logically equal
   payloads always produce identical signing bytes.
 - **Receipt payload** (`infinitecontext.governance_receipt.v1`): operation,
@@ -59,10 +59,32 @@ private key can forge a consistent chain. Publishing the public JWK (e.g. via a
 verify against. Content-level fact-preservation (SUM's NLI auditing) is a
 deliberately separate concern and out of scope here.
 
+Two limits follow from the design:
+
+- **Truncation.** The chain proves that nothing was altered, inserted or removed
+  *between* receipts. Removing the newest receipts leaves a shorter chain that is
+  still valid. To detect that, record the latest receipt's hash somewhere else.
+- **Completeness.** Changes made before `initialize()`, when no key is loaded,
+  leave no receipt.
+
+## Update, 2026-12: fingerprints of erased content
+
+Receipts carried the plain SHA-256 of erased content. For a short value, such as
+a name or phone number, that can be reversed by trying candidates, so the proof of
+an erasure partly undid it. Erasures now carry a keyed digest (`hmac:…`) derived
+from the signing key: `matchesErasedContent()` can still confirm a claimed
+content, but only where that key is held. Exports keep the plain hash, because
+the recipient has the content and should be able to check it. Receipts written
+earlier are left as they are, since changing them would break the chain.
+
+`removeBucket`, `removeChunk` and `deleteUserProfileMemory` now leave receipts
+too. A receipt states how many records were spared by a legal hold, and whether a
+hold was overridden.
+
 ## Consequences
 
 - Deletion and export become *provable*, strengthening the ADR 0001 contract.
 - One new on-disk secret (the signing key) per instance, with the usual key-loss
   caveat: lose it and historical receipts can no longer be verified (though their
-  content remains in the manifest).
-- In-place incremental deletes are a natural follow-up.
+  content remains in the manifest). A damaged `keyring.json` is rebuilt from the
+  key files.

@@ -1,113 +1,112 @@
 #!/usr/bin/env node
 
 /**
- * This script builds a single-file executable for InfiniteContext
- * inspired by the llamafile approach.
+ * Package the command line and its dependencies as one executable file.
+ *
+ * The result is a POSIX shell script followed by a compressed archive. On its
+ * first run it unpacks the archive into the user's cache directory, then hands
+ * over to the Node.js that is installed on the machine. It contains no Node.js
+ * and no language model. See docs/LLAMAFILE.md.
+ *
+ * Usage: npm run build:llamafile   (compiles first, then runs this script)
  */
 
-import fs from 'fs';
-import path from 'path';
-import { execSync } from 'child_process';
-import { fileURLToPath } from 'url';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// Get the directory of the current module
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const rootDir = path.resolve(__dirname, '..');
+const root = fileURLToPath(new URL('..', import.meta.url));
+const output = path.join(root, 'build', 'infinite-context');
+const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 
-// Configuration
-const config = {
-  outputDir: path.join(rootDir, 'dist'),
-  outputFile: 'infinite-context',
-  tempDir: path.join(rootDir, '.build-temp'),
-  version: JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version,
-};
-
-// Ensure output directory exists
-if (!fs.existsSync(config.outputDir)) {
-  fs.mkdirSync(config.outputDir, { recursive: true });
+if (process.platform === 'win32') {
+  throw new Error('The executable is a POSIX shell script: build it on Linux, macOS or WSL.');
+}
+if (!existsSync(path.join(root, 'dist', 'cli.js'))) {
+  throw new Error('dist/cli.js is missing. Run "npm run build" first.');
 }
 
-// Ensure temp directory exists
-if (!fs.existsSync(config.tempDir)) {
-  fs.mkdirSync(config.tempDir, { recursive: true });
-} else {
-  // Clean temp directory
-  fs.rmSync(config.tempDir, { recursive: true, force: true });
-  fs.mkdirSync(config.tempDir, { recursive: true });
-}
+/** The script in front of the archive. The archive starts right after it. */
+function launcher(digest) {
+  const script = (archiveLine) => `#!/bin/sh
+# InfiniteContext ${manifest.version}: a shell script followed by a gzipped tar archive.
+set -eu
 
-console.log('Building InfiniteContext llamafile-style executable...');
+if ! command -v node >/dev/null 2>&1; then
+  echo "infinite-context: Node.js 20 or newer is required." >&2
+  exit 127
+fi
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
+  echo "infinite-context: Node.js 20 or newer is required, found $(node --version)." >&2
+  exit 1
+fi
 
-// Step 1: Build the TypeScript project
-console.log('Building TypeScript project...');
-execSync('npm run build', { stdio: 'inherit', cwd: rootDir });
+cache="\${XDG_CACHE_HOME:-$HOME/.cache}/infinite-context"
+app="$cache/${digest}"
+if [ ! -f "$app/dist/cli.js" ]; then
+  (umask 077 && mkdir -p "$cache")
+  # Unpack beside the final location, so that an interrupted run never leaves
+  # a half-unpacked application in it.
+  unpacked="$(mktemp -d "$cache/unpack.XXXXXX")"
+  trap 'rm -rf "$unpacked"' EXIT
+  tail -n +${archiveLine} "$0" | tar -xzf - -C "$unpacked"
+  # Another run may have finished first; anything else there is incomplete.
+  if [ ! -f "$app/dist/cli.js" ]; then
+    rm -rf "$app"
+    mv "$unpacked" "$app"
+  fi
+  rm -rf "$unpacked"
+  trap - EXIT
+fi
 
-// Step 2: Create a self-contained Node.js application
-console.log('Creating self-contained application...');
-
-// Create package.json for the bundled app
-const packageJson = {
-  name: 'infinite-context-bundled',
-  version: config.version,
-  description: 'Bundled version of InfiniteContext',
-  main: 'index.js',
-  type: 'module',
-  dependencies: {},
-};
-
-fs.writeFileSync(
-  path.join(config.tempDir, 'package.json'),
-  JSON.stringify(packageJson, null, 2)
-);
-
-// Copy the built files
-execSync(`cp -r ${path.join(rootDir, 'dist')}/* ${config.tempDir}/`, { stdio: 'inherit' });
-
-// Step 3: Bundle the application with all dependencies
-console.log('Bundling application with dependencies...');
-execSync(`cd ${config.tempDir} && npm install --omit=dev`, { stdio: 'inherit' });
-
-// Step 4: Create the executable wrapper script
-console.log('Creating executable wrapper...');
-
-const wrapperScript = `#!/bin/sh
-# InfiniteContext Executable v${config.version}
-# This is a self-contained executable for InfiniteContext
-
-# Determine script location
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SCRIPT_PATH="$SCRIPT_DIR/$(basename "$0")"
-
-# Create temporary directory for extraction
-TEMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'infinite-context')"
-trap 'rm -rf "$TEMP_DIR"' EXIT
-
-# Extract the bundled application
-ARCHIVE_START_LINE=$(awk '/^__ARCHIVE_BELOW__/ {print NR + 1; exit 0; }' "$SCRIPT_PATH")
-tail -n +"$ARCHIVE_START_LINE" "$SCRIPT_PATH" | tar xz -C "$TEMP_DIR"
-
-# Run the application
-NODE_PATH="$TEMP_DIR/node_modules" node "$TEMP_DIR/index.js" "$@"
-
-exit $?
-
-__ARCHIVE_BELOW__
+exec node "$app/dist/cli.js" "$@"
 `;
+  return script(script('0').split('\n').length);
+}
 
-fs.writeFileSync(path.join(config.tempDir, 'wrapper.sh'), wrapperScript);
-execSync(`chmod +x ${path.join(config.tempDir, 'wrapper.sh')}`, { stdio: 'inherit' });
+const work = mkdtempSync(path.join(os.tmpdir(), 'infinite-context-build-'));
+try {
+  const stage = path.join(work, 'app');
+  mkdirSync(stage);
+  cpSync(path.join(root, 'dist'), path.join(stage, 'dist'), { recursive: true });
+  cpSync(path.join(root, 'package-lock.json'), path.join(stage, 'package-lock.json'));
 
-// Step 5: Create the archive and append it to the wrapper script
-console.log('Creating final executable...');
-execSync(`cd ${config.tempDir} && tar czf app.tar.gz --exclude="wrapper.sh" --exclude="app.tar.gz" .`, { stdio: 'inherit' });
-execSync(`cat ${path.join(config.tempDir, 'wrapper.sh')} ${path.join(config.tempDir, 'app.tar.gz')} > ${path.join(config.outputDir, config.outputFile)}`, { stdio: 'inherit' });
-execSync(`chmod +x ${path.join(config.outputDir, config.outputFile)}`, { stdio: 'inherit' });
+  // Development scripts do not apply inside the bundle, and the command line
+  // has no Google Drive support, whose client is far larger than all the rest.
+  const { scripts: _scripts, ...bundled } = manifest;
+  const { googleapis: _googleapis, ...optionalDependencies } = manifest.optionalDependencies;
+  writeFileSync(path.join(stage, 'package.json'), JSON.stringify({ ...bundled, optionalDependencies }, null, 2));
 
-// Step 6: Clean up
-console.log('Cleaning up...');
-fs.rmSync(config.tempDir, { recursive: true, force: true });
+  console.log('Installing the locked runtime dependencies...');
+  execFileSync('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], { cwd: stage, stdio: 'inherit' });
 
-console.log(`Build complete! Executable is at: ${path.join(config.outputDir, config.outputFile)}`);
-console.log('You can run it with:');
-console.log(`  ${path.join(config.outputDir, config.outputFile)}`);
+  console.log('Packing...');
+  const archive = path.join(work, 'app.tar.gz');
+  execFileSync('tar', ['-czf', archive, '-C', stage, '.'], {
+    stdio: 'inherit',
+    // Keeps macOS from adding its resource-fork files.
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  });
+  const payload = readFileSync(archive);
+  const digest = createHash('sha256').update(payload).digest('hex').slice(0, 16);
+
+  mkdirSync(path.dirname(output), { recursive: true });
+  // Replaced rather than overwritten: a running copy keeps its own file.
+  rmSync(output, { force: true });
+  writeFileSync(output, Buffer.concat([Buffer.from(launcher(digest)), payload]), { mode: 0o755 });
+
+  const reported = execFileSync(output, ['--version'], {
+    encoding: 'utf8',
+    env: { ...process.env, XDG_CACHE_HOME: path.join(work, 'cache') },
+  }).trim();
+  if (reported !== manifest.version) {
+    throw new Error(`The executable reports version ${reported} instead of ${manifest.version}.`);
+  }
+
+  console.log(`Built and checked ${output} (${(payload.length / (1024 * 1024)).toFixed(1)} MB)`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

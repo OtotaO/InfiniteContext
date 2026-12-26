@@ -1,61 +1,44 @@
 /**
- * Categorization example for InfiniteContext
- * 
- * This example demonstrates how to use the prompt categorization system
- * to automatically categorize prompts and their outputs.
- * 
- * To run this example:
- * 1. Build the project: `npm run build`
- * 2. Run the example: `node dist/examples/categorization-example.js`
+ * Categorization example for InfiniteContext: prompts and their outputs are
+ * filed into buckets automatically, and a manual choice teaches the system.
+ *
+ * It needs an OpenAI API key and keeps its data in
+ * ~/.infinite-context-categorization-example.
+ *
+ * Run it with: npm run example:categorization
  */
 
-import { InfiniteContext, StorageTier } from '../src/index.js';
-import { config } from 'dotenv';
-import path from 'path';
 import os from 'os';
-import { OpenAI } from 'openai';
-
-// Load environment variables from .env file
-config();
+import path from 'path';
+import { InfiniteContext } from '../src/index.js';
+import { openaiClient, runExample } from './setup.js';
 
 async function main() {
+  const openai = openaiClient();
+
   console.log('===== InfiniteContext Categorization Example =====');
 
-  // Create an OpenAI client if API key is available
-  let openaiClient: OpenAI | undefined;
-  if (process.env.OPENAI_API_KEY) {
-    openaiClient = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
-    });
-    console.log('OpenAI client initialized');
-  } else {
-    console.log('No OpenAI API key found, running without embeddings and LLM support');
-    console.log('This example requires OpenAI API key to work properly');
-    return;
-  }
-
-  // Initialize InfiniteContext
   const context = new InfiniteContext({
     basePath: path.join(os.homedir(), '.infinite-context-categorization-example'),
-    openai: openaiClient,
-    categorizerOptions: {
-      cacheSize: 1000,
-      enableLearning: true
-    }
+    openai,
+    categorizerOptions: { cacheSize: 1000, enableLearning: true },
   });
+  await context.initialize({ initializeCategorizer: true });
 
-  console.log('Initializing InfiniteContext...');
-  await context.initialize({
-    initializeCategorizer: true,
-    categorizerOptions: {
-      enableLearning: true
-    }
-  });
-  console.log('Initialization complete');
+  try {
+    await run(context);
+  } finally {
+    // Writes the last changes to disk.
+    await context.shutdown();
+  }
 
+  console.log('\n===== Example Complete =====');
+}
+
+async function run(context: InfiniteContext) {
   // Create some initial buckets for different types of content
   console.log('\nCreating initial buckets...');
-  
+
   // Technical documentation bucket
   await context.storeContent(
     'This bucket contains technical documentation about programming, software development, and computer science.',
@@ -67,7 +50,7 @@ async function main() {
       }
     }
   );
-  
+
   // Creative writing bucket
   await context.storeContent(
     'This bucket contains creative writing, stories, and fictional content.',
@@ -79,7 +62,7 @@ async function main() {
       }
     }
   );
-  
+
   // Data analysis bucket
   await context.storeContent(
     'This bucket contains data analysis, statistics, and data science content.',
@@ -91,15 +74,15 @@ async function main() {
       }
     }
   );
-  
+
   // Update the categorizer with the new buckets
   await context.updateCategorizer();
-  
+
   console.log('Initial buckets created');
 
   // Example 1: Store a technical prompt and output
   console.log('\n--- Example 1: Technical Content ---');
-  
+
   const technicalPrompt = 'Explain how JavaScript promises work and provide an example.';
   const technicalOutput = `
     JavaScript promises are objects that represent the eventual completion or failure of an asynchronous operation and its resulting value.
@@ -148,7 +131,7 @@ async function main() {
 
   // Example 2: Store a creative writing prompt and output
   console.log('\n--- Example 2: Creative Writing ---');
-  
+
   const creativePrompt = 'Write a short story about a robot who discovers emotions.';
   const creativeOutput = `
     # The Feeling Machine
@@ -189,7 +172,7 @@ async function main() {
 
   // Example 3: Store a data analysis prompt and output
   console.log('\n--- Example 3: Data Analysis ---');
-  
+
   const dataPrompt = 'Analyze this dataset of customer purchases and identify trends.';
   const dataOutput = `
     # Customer Purchase Analysis
@@ -236,7 +219,7 @@ async function main() {
 
   // Example 4: Store a new prompt without specifying the bucket
   console.log('\n--- Example 4: Automatic Categorization ---');
-  
+
   const newPrompt = 'How do I implement a binary search tree in Python?';
   const newOutput = `
     # Binary Search Tree Implementation in Python
@@ -253,57 +236,57 @@ async function main() {
     class BinarySearchTree:
         def __init__(self):
             self.root = None
-        
+
         def insert(self, key):
             self.root = self._insert_recursive(self.root, key)
-            
+
         def _insert_recursive(self, root, key):
             # If the tree is empty, return a new node
             if root is None:
                 return Node(key)
-            
+
             # Otherwise, recur down the tree
             if key < root.key:
                 root.left = self._insert_recursive(root.left, key)
             elif key > root.key:
                 root.right = self._insert_recursive(root.right, key)
-                
+
             # Return the (unchanged) node pointer
             return root
-            
+
         def search(self, key):
             return self._search_recursive(self.root, key)
-            
+
         def _search_recursive(self, root, key):
             # Base Cases: root is null or key is present at root
             if root is None or root.key == key:
                 return root
-                
+
             # Key is greater than root's key
             if root.key < key:
                 return self._search_recursive(root.right, key)
-                
+
             # Key is smaller than root's key
             return self._search_recursive(root.left, key)
-            
+
         def inorder_traversal(self):
             result = []
             self._inorder_recursive(self.root, result)
             return result
-            
+
         def _inorder_recursive(self, root, result):
             if root:
                 self._inorder_recursive(root.left, result)
                 result.append(root.key)
                 self._inorder_recursive(root.right, result)
-    
+
     # Example usage
     bst = BinarySearchTree()
     nodes = [50, 30, 20, 40, 70, 60, 80]
-    
+
     for node in nodes:
         bst.insert(node)
-        
+
     print("Inorder traversal:", bst.inorder_traversal())
     print("Search for 40:", bst.search(40).key if bst.search(40) else "Not found")
     print("Search for 100:", bst.search(100).key if bst.search(100) else "Not found")
@@ -324,19 +307,18 @@ async function main() {
   );
   console.log(`New content stored with ID: ${newId}`);
 
-  // Retrieve the stored content to see which bucket it was categorized into
-  const results = await context.retrieveContent(newPrompt);
-  
-  if (results.length > 0) {
-    const chunk = results[0].chunk;
-    console.log(`\nContent was categorized into bucket: ${chunk.metadata.domain}/${chunk.metadata.bucketName}`);
-    console.log(`Categorization confidence: ${(chunk.metadata.categorization as any).confidence.toFixed(2)}`);
-    console.log(`Categorization strategy: ${(chunk.metadata.categorization as any).strategy}`);
+  // Look the chunk up to see where it was filed, and why
+  const stored = context.listMemories().chunks.find((chunk) => chunk.id === newId);
+  if (stored) {
+    const { confidence, strategy } = stored.metadata.categorization as { confidence: number; strategy: string };
+    console.log(`\nContent was categorized into bucket: ${stored.metadata.domain}/${stored.metadata.category ?? stored.metadata.bucketName}`);
+    console.log(`Categorization confidence: ${confidence.toFixed(2)}`);
+    console.log(`Categorization strategy: ${strategy}`);
   }
 
   // Example 5: Manual override with feedback
   console.log('\n--- Example 5: Manual Override with Feedback ---');
-  
+
   const overridePrompt = 'What are the best practices for data visualization?';
   const overrideOutput = `
     # Data Visualization Best Practices
@@ -389,10 +371,6 @@ async function main() {
     }
   );
   console.log(`Content with override stored with ID: ${overrideId}`);
-
-  console.log('\n===== Example Complete =====');
 }
 
-main().catch((error) => {
-  console.error('Error in example:', error);
-});
+runExample(main);

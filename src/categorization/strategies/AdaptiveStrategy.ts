@@ -1,284 +1,142 @@
-/**
- * Adaptive categorization strategy
- * 
- * This strategy learns from past categorizations and user feedback
- * to improve categorization accuracy over time.
- */
+import { randomInt } from 'crypto';
+import { CategoryMetadata, createCategoryResolver } from '../models/CategoryModel.js';
+import { isStopWord, tokenize } from '../utils/TextAnalyzer.js';
 
-import { CategorizationStrategy } from './StrategyInterface.js';
-import { CategoryMatch, CategoryMetadata } from '../models/CategoryModel.js';
+/** The most that feedback can add to or take from a category's score. */
+export const MAX_LEARNED_INFLUENCE = 0.6;
+/** Similar records needed for most of that influence: three reach 86% of it. */
+const EVIDENCE_SCALE = 1.5;
+/** Records less alike than this share only incidental words with the prompt. */
+const MIN_SIMILARITY = 0.25;
+const NEAREST_RECORDS = 15;
+const MAX_RECORDS = 1000;
+const MAX_TOKENS = 128;
+const PROMPT_WEIGHT = 0.75;
 
-/**
- * Feedback record for training the adaptive strategy
- */
+type TokenSet = ReadonlySet<number>;
+
+interface Features {
+  prompt: TokenSet;
+  output: TokenSet;
+}
+
+/** One piece of feedback. Holds salted word hashes and category references, never text. */
 interface FeedbackRecord {
-  prompt: string;
-  output: string;
-  assignedCategory: string;
-  correctedCategory?: string;
-  timestamp: string;
-  features: number[];
+  features: Features;
+  /** The category that was right. */
+  category: string;
+  /** The category that was wrongly assigned, if any. */
+  rejected?: string;
 }
 
 /**
- * Usage statistics for a category
+ * Learns from user feedback. Prompts worded like ones that were corrected or
+ * confirmed before shift the scores of the categories involved, by a bounded
+ * amount, on top of whatever the other strategies found.
  */
-interface CategoryUsageStats {
-  totalUses: number;
-  successfulUses: number;
-  averageConfidence: number;
-}
+export class AdaptiveStrategy {
+  private records: FeedbackRecord[] = [];
+  /** Random per instance, so the hashes mean nothing outside this process. */
+  private readonly salt = randomInt(1, 2 ** 32);
 
-/**
- * Strategy that learns from past categorizations and user feedback
- */
-export class AdaptiveStrategy implements CategorizationStrategy {
-  private categoryUsageStats: Map<string, CategoryUsageStats> = new Map();
-  private userFeedback: FeedbackRecord[] = [];
-  private featureExtractors: Array<(prompt: string, output: string) => number> = [];
-  
   /**
-   * Create a new AdaptiveStrategy
+   * Record feedback about a categorization.
+   *
+   * @param assigned - Reference of the category that was assigned
+   * @param corrected - Reference of the right category; omitted or equal to
+   *   `assigned` when the assignment is confirmed
    */
-  constructor() {
-    // Initialize feature extractors
-    this.initializeFeatureExtractors();
-  }
-  
-  /**
-   * Categorize a prompt and its output using learned patterns
-   * 
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @param categories - Available categories to choose from
-   * @returns Array of category matches, sorted by score (descending)
-   */
-  async categorize(
-    prompt: string,
-    output: string,
-    categories: CategoryMetadata[]
-  ): Promise<CategoryMatch[]> {
-    // Extract features from prompt and output
-    const features = this.extractFeatures(prompt, output);
-    
-    // Use a simple ML model to predict category
-    const predictions = this.predictCategories(features, categories);
-    
-    // Adjust scores based on usage statistics
-    const adjustedPredictions = predictions.map(prediction => {
-      const stats = this.categoryUsageStats.get(prediction.categoryId);
-      
-      if (stats && stats.totalUses > 0) {
-        const successRate = stats.successfulUses / stats.totalUses;
-        // Adjust score based on success rate
-        prediction.score = prediction.score * (0.5 + 0.5 * successRate);
-      }
-      
-      return prediction;
+  recordFeedback(prompt: string, output: string, assigned: string, corrected: string = assigned): void {
+    this.records.push({
+      features: this.extractFeatures(prompt, output),
+      category: corrected,
+      ...(corrected !== assigned ? { rejected: assigned } : {}),
     });
-    
-    // Sort by score (descending)
-    return adjustedPredictions.sort((a, b) => b.score - a.score);
+    if (this.records.length > MAX_RECORDS) this.records.shift();
   }
-  
+
   /**
-   * Record user feedback for future learning
-   * 
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @param assignedCategory - The category that was assigned
-   * @param correctedCategory - The category that should have been assigned (if different)
+   * Score changes suggested by feedback on similar prompts, by category ID, each
+   * within ±{@link MAX_LEARNED_INFLUENCE}. References to unknown categories are
+   * skipped, not forgotten: they count once the category exists.
    */
-  recordFeedback(
-    prompt: string, 
-    output: string, 
-    assignedCategory: string, 
-    correctedCategory?: string
-  ): void {
-    // Extract features for this feedback
+  adjustments(prompt: string, output: string, categories: CategoryMetadata[]): Map<string, number> {
+    const adjustments = new Map<string, number>();
+    if (this.records.length === 0) return adjustments;
+
     const features = this.extractFeatures(prompt, output);
-    
-    // Add to feedback records
-    this.userFeedback.push({
-      prompt,
-      output,
-      assignedCategory,
-      correctedCategory,
-      timestamp: new Date().toISOString(),
-      features
-    });
-    
-    // Update usage statistics for assigned category
-    this.updateCategoryStats(assignedCategory, !correctedCategory);
-    
-    // If a correction was made, also update the corrected category
-    if (correctedCategory) {
-      this.updateCategoryStats(correctedCategory, true);
-    }
-    
-    // Periodically retrain the model
-    this.checkAndRetrain();
-  }
-  
-  /**
-   * Initialize feature extractors
-   */
-  private initializeFeatureExtractors(): void {
-    // Text length features
-    this.featureExtractors.push(
-      (prompt, output) => prompt.length / 1000, // Normalized prompt length
-      (prompt, output) => output.length / 1000, // Normalized output length
-      (prompt, output) => prompt.split(/\s+/).length / 100, // Normalized word count
-      (prompt, output) => output.split(/\s+/).length / 100 // Normalized word count
-    );
-    
-    // Question features
-    this.featureExtractors.push(
-      (prompt, output) => prompt.includes('?') ? 1 : 0, // Is prompt a question?
-      (prompt, output) => (prompt.match(/\?/g) || []).length / 10 // Number of questions
-    );
-    
-    // Code features
-    this.featureExtractors.push(
-      (prompt, output) => prompt.includes('```') ? 1 : 0, // Contains code blocks
-      (prompt, output) => output.includes('```') ? 1 : 0, // Contains code blocks
-      (prompt, output) => {
-        // Check for common programming keywords
-        const codeKeywords = ['function', 'class', 'import', 'const', 'var', 'let', 'return'];
-        return codeKeywords.filter(kw => prompt.includes(kw)).length / codeKeywords.length;
-      }
-    );
-    
-    // Command features
-    this.featureExtractors.push(
-      (prompt, output) => prompt.includes('$') || prompt.includes('>') ? 1 : 0, // Contains command prompts
-      (prompt, output) => output.includes('$') || output.includes('>') ? 1 : 0 // Contains command prompts
-    );
-  }
-  
-  /**
-   * Extract features from prompt and output
-   * 
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @returns Array of numerical features
-   */
-  private extractFeatures(prompt: string, output: string): number[] {
-    return this.featureExtractors.map(extractor => extractor(prompt, output));
-  }
-  
-  /**
-   * Predict categories based on features
-   * 
-   * @param features - Extracted features
-   * @param categories - Available categories
-   * @returns Array of category matches with scores
-   */
-  private predictCategories(features: number[], categories: CategoryMetadata[]): CategoryMatch[] {
-    // If we don't have enough feedback data, return empty predictions
-    if (this.userFeedback.length < 10) {
-      return [];
-    }
-    
-    const predictions: CategoryMatch[] = [];
-    
-    // For each category, calculate similarity to previous feedback
-    for (const category of categories) {
-      // Find feedback records for this category
-      const categoryFeedback = this.userFeedback.filter(fb => 
-        fb.correctedCategory === category.id || 
-        (fb.assignedCategory === category.id && !fb.correctedCategory)
-      );
-      
-      // Skip categories with no feedback
-      if (categoryFeedback.length === 0) {
-        continue;
-      }
-      
-      // Calculate similarity to each feedback record
-      const similarities = categoryFeedback.map(fb => {
-        return this.featureSimilarity(features, fb.features);
-      });
-      
-      // Use the highest similarity as the score
-      const score = Math.max(...similarities);
-      
-      predictions.push({
-        categoryId: category.id,
-        score,
-        strategy: 'adaptive'
-      });
-    }
-    
-    return predictions;
-  }
-  
-  /**
-   * Calculate similarity between feature vectors
-   * 
-   * @param a - First feature vector
-   * @param b - Second feature vector
-   * @returns Similarity score (0-1)
-   */
-  private featureSimilarity(a: number[], b: number[]): number {
-    // Use Euclidean distance, converted to similarity
-    let sumSquaredDiff = 0;
-    
-    for (let i = 0; i < a.length; i++) {
-      const diff = a[i] - b[i];
-      sumSquaredDiff += diff * diff;
-    }
-    
-    const distance = Math.sqrt(sumSquaredDiff);
-    
-    // Convert distance to similarity (1 for identical, approaching 0 for very different)
-    return 1 / (1 + distance);
-  }
-  
-  /**
-   * Update usage statistics for a category
-   * 
-   * @param categoryId - The category ID
-   * @param successful - Whether the categorization was successful
-   */
-  private updateCategoryStats(categoryId: string, successful: boolean): void {
-    const stats = this.categoryUsageStats.get(categoryId) || {
-      totalUses: 0,
-      successfulUses: 0,
-      averageConfidence: 0
+    const nearest = this.records
+      .map(record => ({ record, similarity: this.similarity(features, record.features) }))
+      .filter(({ similarity }) => similarity >= MIN_SIMILARITY)
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, NEAREST_RECORDS);
+
+    // Two buckets can share a name and domain; callers cannot tell them apart, so
+    // feedback applies to both.
+    const resolve = createCategoryResolver(categories);
+    const evidence = new Map<string, number>();
+    const count = (reference: string | undefined, amount: number): void => {
+      const key = reference !== undefined ? resolve(reference)?.key : undefined;
+      if (key !== undefined) evidence.set(key, (evidence.get(key) ?? 0) + amount);
     };
-    
-    stats.totalUses++;
-    
-    if (successful) {
-      stats.successfulUses++;
+    for (const { record, similarity } of nearest) {
+      count(record.category, similarity);
+      count(record.rejected, -similarity);
     }
-    
-    this.categoryUsageStats.set(categoryId, stats);
+
+    for (const { id, key } of categories) {
+      const amount = evidence.get(key);
+      if (!amount) continue;
+      const strength = 1 - Math.exp(-Math.abs(amount) / EVIDENCE_SCALE);
+      adjustments.set(id, Math.sign(amount) * strength * MAX_LEARNED_INFLUENCE);
+    }
+    return adjustments;
   }
-  
-  /**
-   * Check if we have enough new data to warrant retraining
-   */
-  private checkAndRetrain(): void {
-    // Retrain every 100 feedback records
-    if (this.userFeedback.length % 100 === 0 && this.userFeedback.length > 0) {
-      this.retrainModel();
+
+  /** Rewrite the category references held by feedback, e.g. after buckets changed. */
+  mapReferences(map: (reference: string) => string): void {
+    for (const record of this.records) {
+      record.category = map(record.category);
+      if (record.rejected !== undefined) record.rejected = map(record.rejected);
     }
   }
-  
-  /**
-   * Retrain the model using accumulated feedback
-   */
-  private retrainModel(): void {
-    // In a real implementation, this would train a more sophisticated model
-    // For now, we just use the feedback directly in the prediction logic
-    console.log(`Retraining adaptive model with ${this.userFeedback.length} feedback records`);
-    
-    // Optionally, we could prune old feedback to keep the model current
-    if (this.userFeedback.length > 1000) {
-      // Keep only the most recent 1000 records
-      this.userFeedback = this.userFeedback.slice(-1000);
+
+  private extractFeatures(prompt: string, output: string): Features {
+    return { prompt: this.hashTokens(prompt), output: this.hashTokens(output) };
+  }
+
+  private hashTokens(text: string): TokenSet {
+    const hashes = new Set<number>();
+    for (const token of tokenize(text)) {
+      if (isStopWord(token)) continue;
+      hashes.add(this.hashToken(token));
+      if (hashes.size >= MAX_TOKENS) break;
     }
+    return hashes;
+  }
+
+  /** FNV-1a over a salted seed. */
+  private hashToken(token: string): number {
+    let hash = this.salt;
+    for (let i = 0; i < token.length; i++) {
+      hash = Math.imul(hash ^ token.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    return hash;
+  }
+
+  private similarity(a: Features, b: Features): number {
+    const prompt = this.overlap(a.prompt, b.prompt);
+    if (a.output.size === 0 || b.output.size === 0) return prompt;
+    const output = this.overlap(a.output, b.output);
+    if (a.prompt.size === 0 || b.prompt.size === 0) return output;
+    return prompt * PROMPT_WEIGHT + output * (1 - PROMPT_WEIGHT);
+  }
+
+  /** Cosine similarity of two sets (0-1). */
+  private overlap(a: TokenSet, b: TokenSet): number {
+    if (a.size === 0 || b.size === 0) return 0;
+    let shared = 0;
+    for (const token of a) if (b.has(token)) shared++;
+    return shared / Math.sqrt(a.size * b.size);
   }
 }

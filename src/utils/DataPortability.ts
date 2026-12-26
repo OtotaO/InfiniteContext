@@ -1,26 +1,31 @@
 /**
- * Data portability utilities for InfiniteContext
+ * Data portability: export chunks to JSON, JSONL or CSV files and import them
+ * into a memory store, in any combination of format and gzip compression.
  *
- * This module provides utilities for exporting and importing data
- * to enable cross-platform compatibility and data migration.
+ * Exports contain memory content: files are written atomically and readable by
+ * their owner only.
  */
 
-import fs from 'fs';
+import { createReadStream } from 'fs';
 import path from 'path';
-import { createGzip, createGunzip } from 'zlib';
-import { pipeline } from 'stream/promises';
-import { createReadStream, createWriteStream } from 'fs';
+import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
-import { Chunk, ChunkSummary, EmbeddingFunction, StorageTier, Vector } from '../core/types.js';
-import { MemoryManager } from '../core/MemoryManager.js';
-import { SummarizationEngine } from '../summarization/SummarizationEngine.js';
+import { pipeline } from 'stream/promises';
+import { TextDecoder, promisify } from 'util';
+import { createGunzip, gzip } from 'zlib';
+import type { Bucket } from '../core/Bucket.js';
+import type { MemoryManager } from '../core/MemoryManager.js';
+import { Chunk, ChunkSummary, EmbeddingFunction, Metadata, StorageTier } from '../core/types.js';
+import type { SummarizationEngine } from '../summarization/SummarizationEngine.js';
+import { forEachConcurrent } from './Concurrency.js';
 import { errorHandler, StorageError, ErrorCodes } from './ErrorHandler.js';
-import { transactionManager, createOperation } from './TransactionManager.js';
-import { calculateChunkHash } from './IntegrityVerifier.js';
-import { sanitizeChunkForExport } from './MemorySafety.js';
+import { ensurePrivateDir, pathExists, writeFileAtomic } from './FileUtils.js';
+import { calculateChunkHash, matchesHash } from './IntegrityVerifier.js';
+import { isDeleted, isOnLegalHold, isTombstone, sanitizeChunkForExport } from './MemorySafety.js';
 
 /**
- * Export format
+ * Export format. JSON files are parsed as a whole, which limits an import to
+ * about 500 MB of text; JSONL and CSV files are read piece by piece.
  */
 export enum ExportFormat {
   JSON = 'json',
@@ -32,36 +37,76 @@ export enum ExportFormat {
  * Export options
  */
 export interface ExportOptions {
+  /** Defaults to the format named by the extension of `outputPath`, else JSON. */
   format?: ExportFormat;
+  /** File to write, replacing any existing one. `.gz` is appended when compressing. */
   outputPath: string;
-  bucketName?: string;
-  bucketDomain?: string;
   compress?: boolean;
+  /**
+   * Include embeddings (default true). Without them the file is smaller, but
+   * importing it requires `generateEmbeddings`.
+   */
   includeEmbeddings?: boolean;
+  /** Include summaries (default true). */
   includeSummaries?: boolean;
+  /** Only export chunks whose bucket has this name. */
+  bucketName?: string;
+  /** Only export chunks of this domain. */
+  bucketDomain?: string;
   filter?: (chunk: Chunk) => boolean;
-  redactDeleted?: boolean;
+  /**
+   * Include the markers of deleted chunks (default false). Markers of redacted
+   * chunks are always included; neither contains the erased content.
+   */
   includeDeleted?: boolean;
 }
+
+/** What to do with an imported chunk whose id is already in the store. */
+export type ImportConflictPolicy =
+  /** Keep the stored chunk (default). */
+  | 'skip'
+  /** Overwrite the stored chunk. It stays in its bucket unless a bucket option is given. */
+  | 'replace'
+  /** Import the chunk next to the stored one, under a new id. */
+  | 'new-id';
 
 /**
  * Import options
  */
 export interface ImportOptions {
   inputPath: string;
-  bucketName?: string;
-  bucketDomain?: string;
+  /** Defaults to the format named by the file extension, ignoring `.gz`. */
+  format?: ExportFormat;
+  /** Defaults to true for `.gz` files. */
   decompress?: boolean;
-  generateEmbeddings?: boolean;
-  generateSummaries?: boolean;
-  embeddingFunction?: EmbeddingFunction;
-  summarizationEngine?: SummarizationEngine;
+  /** The store to import into. Required unless `dryRun` is set. */
   memoryManager?: MemoryManager;
+  /** Read and check everything, but store nothing and call no model. */
+  dryRun?: boolean;
+  /** Import into this bucket instead of the one recorded in each chunk. */
+  bucketName?: string;
+  /** Import into this domain instead of the one recorded in each chunk. */
+  bucketDomain?: string;
   preferredTier?: StorageTier;
+  /** Defaults to `'skip'`. */
+  onConflict?: ImportConflictPolicy;
+  /**
+   * Import chunks whose id was redacted or deleted in this store, under a new
+   * id; the marker of the erasure stays. Without it they are skipped under every
+   * conflict policy, so importing an old export does not undo an erasure.
+   */
+  reviveErased?: boolean;
+  /** Import chunks that do not match the hash they were exported with. */
+  allowHashMismatch?: boolean;
+  /** Generate embeddings for chunks that have none. Requires `embeddingFunction`. */
+  generateEmbeddings?: boolean;
+  embeddingFunction?: EmbeddingFunction;
+  /** Replace all summaries with new ones. Requires `summarizationEngine`. */
+  generateSummaries?: boolean;
+  summarizationEngine?: SummarizationEngine;
   summaryLevels?: number;
   filter?: (chunk: Chunk) => boolean;
-  redactDeleted?: boolean;
-  includeDeleted?: boolean;
+  /** Called once per record in the file, whatever its outcome. */
   onProgress?: (progress: ImportProgress) => void;
 }
 
@@ -87,12 +132,12 @@ export interface ExportResult {
   compressed: boolean;
 }
 
-/**
- * Import result
- */
 export interface SkippedImportChunk {
   chunkId?: string;
+  /** Position of the record in the file, from 0. */
   index: number;
+  /** Line the record starts on, from 1 (JSONL and CSV only). */
+  line?: number;
   reason: string;
 }
 
@@ -101,16 +146,49 @@ export interface StorageFailure {
   error: Error;
 }
 
+/**
+ * Import result. Every record is counted once in `succeeded`, `failed` or `skipped`.
+ */
 export interface ImportResult {
   total: number;
+  /** Chunks stored, or in a dry run, chunks that could be. */
   succeeded: number;
   failed: number;
   skipped: number;
+  /** Ids stored by this import, after any renaming. Empty in a dry run. */
   insertedChunkIds: string[];
+  /** Chunks stored under a new id because of `onConflict: 'new-id'` or `reviveErased`. */
+  renamedChunkIds: Array<{ from: string; to: string }>;
+  /** Every skipped record with the reason it was skipped. */
   skippedInvalidChunks: SkippedImportChunk[];
   storageFailures: StorageFailure[];
   errors: Error[];
+  /** In a dry run only: the chunks that would be stored. */
+  chunks?: Chunk[];
 }
+
+/** One record of an import file, before it is known to be a chunk. */
+type ParsedRecord = { line?: number } & ({ value: unknown } | { error: string });
+
+/** State of one import. */
+interface ImportRun {
+  options: ImportOptions;
+  result: ImportResult;
+  /** Ids of the records imported so far, as they are in the file. */
+  takenIds: Set<string>;
+  createdBuckets: Map<string, Bucket>;
+}
+
+/** Thrown while processing a record that is left out on purpose. */
+class SkipRecord extends Error {}
+
+const gzipAsync = promisify(gzip);
+const DEFAULT_BUCKET_NAME = 'default';
+const DEFAULT_DOMAIN = 'general';
+
+const EXPORT_CHUNKS_PER_BUFFER = 256;
+/** Every stored chunk waits for a manifest write; chunks stored together share one. */
+const STORE_CONCURRENCY = 32;
 
 /**
  * Data portability manager for exporting and importing data
@@ -130,673 +208,674 @@ export class DataPortabilityManager {
   }
 
   /**
-   * Export chunks to a file
+   * Export chunks to a file. Each exported chunk carries a hash of exactly what
+   * was exported, which the import checks.
    *
-   * @param chunks - The chunks to export
+   * @param chunks - The chunks to export; they are not modified
    * @param options - The export options
    * @returns The export result
    */
   public async exportChunks(chunks: Chunk[], options: ExportOptions): Promise<ExportResult> {
     try {
-      // Create output directory if it doesn't exist
-      const outputDir = path.dirname(options.outputPath);
-      if (!fs.existsSync(outputDir)) {
-        await fs.promises.mkdir(outputDir, { recursive: true });
-      }
-      // Filter chunks if a filter is provided and remove deleted memories by default.
-      const filteredChunks = (options.filter ? chunks.filter(options.filter) : chunks)
-        .map(chunk => sanitizeChunkForExport(chunk, !!options.includeDeleted))
-        .filter((chunk): chunk is Chunk => chunk !== null);
-
-      // Process chunks for export
-      const processedChunks = filteredChunks.map(chunk => {
-        const processedChunk = { ...chunk, metadata: { ...chunk.metadata } };
-
-        // Remove embeddings if not included
-        if (!options.includeEmbeddings) {
-          processedChunk.embedding = [];
-        }
-
-        // Remove summaries if not included
-        if (!options.includeSummaries) {
-          processedChunk.summaries = [];
-        }
-
-        // Add hash for integrity verification
-        (processedChunk.metadata as any).hash = calculateChunkHash(processedChunk);
-
-        return processedChunk;
-      });
-
-      // Export chunks based on format
-      let outputPath = options.outputPath;
-      let size = 0;
-
-      if (options.compress) {
-        outputPath = `${outputPath}.gz`;
+      const format = resolveFormat(options.format, options.outputPath) ?? ExportFormat.JSON;
+      if (!Object.values(ExportFormat).includes(format)) {
+        throw new Error(`Unsupported export format: ${format}`);
       }
 
-      switch (options.format || ExportFormat.JSON) {
-        case ExportFormat.JSON:
-          size = await this.exportAsJSON(processedChunks, outputPath, options.compress);
-          break;
+      const exported = chunks
+        .filter(chunk => options.bucketName === undefined || chunk.metadata.bucketName === options.bucketName)
+        .filter(chunk => options.bucketDomain === undefined || chunk.metadata.domain === options.bucketDomain)
+        .filter(chunk => !options.filter || options.filter(chunk))
+        .map(chunk => sanitizeChunkForExport(chunk, options.includeDeleted))
+        .filter((chunk): chunk is Chunk => chunk !== null)
+        .map(chunk => {
+          if (options.includeEmbeddings === false) chunk.embedding = [];
+          if (options.includeSummaries === false) chunk.summaries = [];
+          if (format === ExportFormat.CSV) chunk.content = wellFormed(chunk.content);
+          chunk.metadata.hash = calculateChunkHash(chunk);
+          return chunk;
+        });
 
-        case ExportFormat.JSONL:
-          size = await this.exportAsJSONL(processedChunks, outputPath, options.compress);
-          break;
+      const plain = serialize(exported, format);
+      const data = options.compress ? await gzipAsync(plain) : plain;
+      const outputPath = options.compress && !hasGzipExtension(options.outputPath)
+        ? `${options.outputPath}.gz`
+        : options.outputPath;
 
-        case ExportFormat.CSV:
-          size = await this.exportAsCSV(processedChunks, outputPath, options.compress);
-          break;
+      await ensurePrivateDir(path.dirname(outputPath));
+      await writeFileAtomic(outputPath, data);
 
-        default:
-          throw new Error(`Unsupported export format: ${options.format}`);
-      }
-
-      return {
-        path: outputPath,
-        format: options.format || ExportFormat.JSON,
-        count: processedChunks.length,
-        size,
-        compressed: !!options.compress,
-      };
+      return { path: outputPath, format, count: exported.length, size: data.length, compressed: !!options.compress };
     } catch (error) {
-      errorHandler.handleError(
-        new StorageError(`Export failed: ${(error as Error).message}`, {
-          code: ErrorCodes.STORAGE_WRITE_FAILED,
-          details: {
-            outputPath: options.outputPath,
-            error,
-          },
-          recoverable: false,
-        })
-      );
-
+      errorHandler.handleError(new StorageError(`Export failed: ${(error as Error).message}`, {
+        code: ErrorCodes.STORAGE_WRITE_FAILED,
+        details: { outputPath: options.outputPath },
+        cause: error as Error,
+      }));
       throw error;
     }
   }
 
   /**
-   * Import chunks from a file
+   * Import chunks from a file.
+   *
+   * The whole file is read and parsed before anything is stored, so an
+   * unreadable file changes nothing. After that, records are handled one by one:
+   * bad ones are reported in the result and do not stop the rest.
    *
    * @param options - The import options
    * @returns The import result
    */
   public async importChunks(options: ImportOptions): Promise<ImportResult> {
+    let records: ParsedRecord[];
     try {
-      // Check if input file exists
-      if (!fs.existsSync(options.inputPath)) {
-        throw new Error(`Input file not found: ${options.inputPath}`);
-      }
-
-      // Determine import format based on file extension
-      const ext = path.extname(options.inputPath).toLowerCase();
-      let format: ExportFormat;
-      let inputPath = options.inputPath;
-
-      if (ext === '.gz') {
-        // If file is compressed, get the original extension
-        const baseExt = path.extname(path.basename(options.inputPath, ext)).toLowerCase();
-
-        if (baseExt === '.json') {
-          format = ExportFormat.JSON;
-        } else if (baseExt === '.jsonl') {
-          format = ExportFormat.JSONL;
-        } else if (baseExt === '.csv') {
-          format = ExportFormat.CSV;
-        } else {
-          throw new Error(`Unsupported import format: ${baseExt}`);
-        }
-
-        // Set decompress to true if not specified
-        if (options.decompress === undefined) {
-          options.decompress = true;
-        }
-      } else if (ext === '.json') {
-        format = ExportFormat.JSON;
-      } else if (ext === '.jsonl') {
-        format = ExportFormat.JSONL;
-      } else if (ext === '.csv') {
-        format = ExportFormat.CSV;
-      } else {
-        throw new Error(`Unsupported import format: ${ext}`);
-      }
-
-      // Import chunks based on format
-      let chunks: Chunk[];
-
-      switch (format) {
-        case ExportFormat.JSON:
-          chunks = await this.importFromJSON(inputPath, options.decompress);
-          break;
-
-        case ExportFormat.JSONL:
-          chunks = await this.importFromJSONL(inputPath, options.decompress);
-          break;
-
-        case ExportFormat.CSV:
-          chunks = await this.importFromCSV(inputPath, options.decompress);
-          break;
-
-        default:
-          throw new Error(`Unsupported import format: ${format}`);
-      }
-
-      const result: ImportResult = {
-        total: chunks.length,
-        succeeded: 0,
-        failed: 0,
-        skipped: 0,
-        insertedChunkIds: [],
-        skippedInvalidChunks: [],
-        storageFailures: [],
-        errors: [],
-      };
-
-      const memoryManager = options.memoryManager;
-      const embeddingFunction = options.embeddingFunction;
-      const summarizationEngine = options.summarizationEngine;
-
-      if (options.generateEmbeddings && !embeddingFunction) {
-        throw new Error('An embeddingFunction is required when generateEmbeddings is enabled');
-      }
-
-      if (options.generateSummaries && !summarizationEngine) {
-        throw new Error('A summarizationEngine is required when generateSummaries is enabled');
-      }
-
-      for (let index = 0; index < chunks.length; index++) {
-        const chunk = chunks[index];
-        const chunkId = chunk?.id;
-
-        if (!this.isValidImportChunkShape(chunk)) {
-          result.skipped++;
-          result.skippedInvalidChunks.push({
-            chunkId,
-            index,
-            reason: 'Chunk must include a string id, string content, metadata object, and summaries array',
-          });
-          continue;
-        }
-
-        if (options.filter && !options.filter(chunk)) {
-          result.skipped++;
-          result.skippedInvalidChunks.push({
-            chunkId: chunk.id,
-            index,
-            reason: 'Chunk rejected by import filter',
-          });
-          continue;
-        }
-
-        chunk.metadata.id = chunk.metadata.id || chunk.id;
-        chunk.metadata.timestamp = chunk.metadata.timestamp || new Date().toISOString();
-        chunk.metadata.source = chunk.metadata.source || 'import';
-        chunk.metadata.tags = Array.isArray(chunk.metadata.tags) ? chunk.metadata.tags : [];
-
-        const importedBucketName = typeof chunk.metadata.bucketName === 'string'
-          ? chunk.metadata.bucketName
-          : undefined;
-        const bucketName = options.bucketName || importedBucketName || 'default';
-        const bucketDomain = options.bucketDomain || chunk.metadata.domain || 'general';
-        chunk.metadata.bucketName = bucketName;
-        chunk.metadata.domain = bucketDomain;
-
-        if (!this.hasValidEmbedding(chunk.embedding)) {
-          if (!options.generateEmbeddings || !embeddingFunction) {
-            result.skipped++;
-            result.skippedInvalidChunks.push({
-              chunkId: chunk.id,
-              index,
-              reason: 'Chunk is missing a valid embedding and embedding generation was not enabled',
-            });
-            continue;
-          }
-
-          try {
-            chunk.embedding = await embeddingFunction(chunk.content);
-          } catch (error) {
-            result.failed++;
-            const importError = new Error(`Failed to generate embedding for chunk ${chunk.id}: ${(error as Error).message}`);
-            result.errors.push(importError);
-            continue;
-          }
-
-          if (!this.hasValidEmbedding(chunk.embedding)) {
-            result.skipped++;
-            result.skippedInvalidChunks.push({
-              chunkId: chunk.id,
-              index,
-              reason: 'Generated embedding was empty or invalid',
-            });
-            continue;
-          }
-        }
-
-        if (options.generateSummaries && summarizationEngine) {
-          try {
-            chunk.summaries = await summarizationEngine.summarize(chunk.content, options.summaryLevels);
-          } catch (error) {
-            result.failed++;
-            const importError = new Error(`Failed to generate summaries for chunk ${chunk.id}: ${(error as Error).message}`);
-            result.errors.push(importError);
-            continue;
-          }
-        }
-
-        try {
-          if (memoryManager) {
-            const bucket = this.getOrCreateImportBucket(memoryManager, bucketName, bucketDomain);
-            bucket.addChunk(chunk);
-            result.insertedChunkIds.push(chunk.id);
-          }
-        } catch (error) {
-          result.failed++;
-          const importError = new Error(`Failed to insert chunk ${chunk.id} into vector store: ${(error as Error).message}`);
-          result.errors.push(importError);
-          continue;
-        }
-
-        if (memoryManager) {
-          try {
-            await memoryManager.storeChunk(chunk, options.preferredTier || StorageTier.LOCAL);
-          } catch (error) {
-            result.failed++;
-            const importError = new Error(`Failed to persist imported chunk ${chunk.id}: ${(error as Error).message}`);
-            result.storageFailures.push({
-              chunkId: chunk.id,
-              error: error as Error,
-            });
-            result.errors.push(importError);
-            continue;
-          }
-        }
-
-        result.succeeded++;
-
-        options.onProgress?.({
-          total: result.total,
-          processed: index + 1,
-          succeeded: result.succeeded,
-          failed: result.failed,
-          skipped: result.skipped,
-        });
-      }
-
-      return result;
+      this.validateImportOptions(options);
+      records = await readRecords(options);
     } catch (error) {
-      errorHandler.handleError(
-        new StorageError(`Import failed: ${(error as Error).message}`, {
-          code: ErrorCodes.STORAGE_READ_FAILED,
-          details: {
-            inputPath: options.inputPath,
-            error,
-          },
-          recoverable: false,
-        })
-      );
+      errorHandler.handleError(new StorageError(`Import failed: ${(error as Error).message}`, {
+        code: ErrorCodes.STORAGE_READ_FAILED,
+        details: { inputPath: options.inputPath },
+        cause: error as Error,
+      }));
+      throw error;
+    }
 
+    const result: ImportResult = {
+      total: records.length,
+      succeeded: 0,
+      failed: 0,
+      skipped: 0,
+      insertedChunkIds: [],
+      renamedChunkIds: [],
+      skippedInvalidChunks: [],
+      storageFailures: [],
+      errors: [],
+      ...(options.dryRun ? { chunks: [] } : {}),
+    };
+    const run: ImportRun = { options, result, takenIds: new Set(), createdBuckets: new Map() };
+    const insertedIds: string[] = [];
+
+    // Models are called one at a time: embedding services limit request rates.
+    const concurrency = options.generateEmbeddings || options.generateSummaries ? 1 : STORE_CONCURRENCY;
+    await forEachConcurrent(records, concurrency, async (record, index) => {
+      try {
+        if ('error' in record) throw new SkipRecord(record.error);
+        const storedId = await this.importRecord(record.value, run);
+        if (storedId !== undefined) insertedIds[index] = storedId;
+        result.succeeded++;
+      } catch (error) {
+        if (error instanceof SkipRecord) {
+          const id = 'value' in record ? (record.value as { id?: unknown } | null)?.id : undefined;
+          result.skipped++;
+          result.skippedInvalidChunks.push({
+            chunkId: typeof id === 'string' ? id : undefined,
+            index,
+            ...(record.line === undefined ? {} : { line: record.line }),
+            reason: error.message,
+          });
+        } else {
+          result.failed++;
+          result.errors.push(error as Error);
+        }
+      }
+
+      const { total, succeeded, failed, skipped } = result;
+      options.onProgress?.({ total, processed: succeeded + failed + skipped, succeeded, failed, skipped });
+    });
+    result.insertedChunkIds = insertedIds.filter(id => id !== undefined);
+    result.skippedInvalidChunks.sort((a, b) => a.index - b.index);
+
+    if (options.memoryManager && !options.dryRun) {
+      for (const bucket of run.createdBuckets.values()) {
+        if (bucket.getChunkCount(true, true) === 0 && bucket.getSubBuckets().size === 0) {
+          options.memoryManager.removeBucket(bucket.getId());
+        }
+      }
+      try {
+        await options.memoryManager.flush();
+      } catch (error) {
+        result.errors.push(new Error(
+          `Imported chunks may not survive a restart: ${(error as Error).message}`, { cause: error }
+        ));
+      }
+    }
+
+    return result;
+  }
+
+  private validateImportOptions(options: ImportOptions): void {
+    if (!options.memoryManager && !options.dryRun) {
+      throw new Error('A memoryManager is required to import chunks; set dryRun to only check the file');
+    }
+    if (options.generateEmbeddings && !options.embeddingFunction) {
+      throw new Error('An embeddingFunction is required when generateEmbeddings is enabled');
+    }
+    if (options.generateSummaries && !options.summarizationEngine) {
+      throw new Error('A summarizationEngine is required when generateSummaries is enabled');
+    }
+    if (options.onConflict !== undefined && !['skip', 'replace', 'new-id'].includes(options.onConflict)) {
+      throw new Error(`Unsupported onConflict policy: ${options.onConflict}`);
+    }
+  }
+
+  /**
+   * Check one record and store it. Throws {@link SkipRecord} to leave it out.
+   *
+   * @returns The id it was stored under, or undefined in a dry run
+   */
+  private async importRecord(value: unknown, run: ImportRun): Promise<string | undefined> {
+    const { options, result, takenIds } = run;
+    let chunk = parseChunk(value, options.allowHashMismatch);
+    // A marker in a hand-made file may still carry the content it says was erased.
+    if (isTombstone(chunk)) chunk = sanitizeChunkForExport(chunk, true)!;
+    const isMarker = isTombstone(chunk);
+    const originalId = chunk.id;
+
+    if (options.filter && !options.filter(chunk)) {
+      throw new SkipRecord('Chunk rejected by import filter');
+    }
+    if (!isMarker && !isValidEmbedding(chunk.embedding) && !options.generateEmbeddings) {
+      throw new SkipRecord('Chunk is missing a valid embedding and embedding generation was not enabled');
+    }
+    this.resolveConflict(chunk, originalId, options);
+    const isDuplicate = takenIds.has(originalId);
+    if (isDuplicate) {
+      if (isMarker || options.onConflict !== 'new-id') {
+        throw new SkipRecord('The file contains another chunk with this id');
+      }
+      rename(chunk, originalId);
+    }
+
+    // Taken before the first await, so that a duplicate handled concurrently sees it.
+    takenIds.add(originalId);
+    try {
+      if (options.dryRun) {
+        result.chunks!.push(chunk);
+        return undefined;
+      }
+      if (!isMarker) await this.generateMissingParts(chunk, options);
+
+      // The store may have changed while models were running: an id that was free
+      // may be in use now, and a memory may have been erased.
+      const bucket = this.resolveConflict(chunk, originalId, options) ?? this.getOrCreateBucket(chunk.metadata, run);
+      const stored = await this.store(bucket, chunk, run);
+      if (stored.id !== originalId) result.renamedChunkIds.push({ from: originalId, to: stored.id });
+      return stored.id;
+    } catch (error) {
+      if (!isDuplicate) takenIds.delete(originalId);
       throw error;
     }
   }
 
   /**
-   * Get an existing import target bucket or create one for the imported chunk.
-   */
-  private getOrCreateImportBucket(
-    memoryManager: MemoryManager,
-    bucketName: string,
-    bucketDomain: string
-  ): ReturnType<MemoryManager['createBucket']> {
-    const existingBucket = Array.from(memoryManager.getBuckets().values())
-      .find(bucket => bucket.getName() === bucketName && bucket.getDomain() === bucketDomain);
-
-    if (existingBucket) {
-      return existingBucket;
-    }
-
-    return memoryManager.createBucket({
-      name: bucketName,
-      domain: bucketDomain,
-      description: `Imported bucket for ${bucketName} (${bucketDomain})`,
-    });
-  }
-
-  /**
-   * Check whether an imported chunk has the minimal shape needed for import.
-   */
-  private isValidImportChunkShape(chunk: unknown): chunk is Chunk {
-    if (!chunk || typeof chunk !== 'object') {
-      return false;
-    }
-
-    const candidate = chunk as Partial<Chunk>;
-    return (
-      typeof candidate.id === 'string' &&
-      candidate.id.length > 0 &&
-      typeof candidate.content === 'string' &&
-      candidate.content.length > 0 &&
-      typeof candidate.metadata === 'object' &&
-      candidate.metadata !== null &&
-      Array.isArray(candidate.summaries)
-    );
-  }
-
-  /**
-   * Check whether an embedding exists and contains only finite numeric values.
-   */
-  private hasValidEmbedding(embedding: Vector | undefined): embedding is Vector {
-    return Array.isArray(embedding) && embedding.length > 0 && embedding.every(value => Number.isFinite(value));
-  }
-
-  /**
-   * Export chunks as JSON
+   * Apply the conflict policy to a chunk whose id is already in the store,
+   * renaming it if needed.
    *
-   * @param chunks - The chunks to export
-   * @param outputPath - The output file path
-   * @param compress - Whether to compress the output
-   * @returns The size of the exported file
+   * @returns The bucket to store it in, if that is determined by the stored chunk
    */
-  private async exportAsJSON(chunks: Chunk[], outputPath: string, compress?: boolean): Promise<number> {
-    const jsonData = JSON.stringify(chunks, null, 2);
+  private resolveConflict(chunk: Chunk, originalId: string, options: ImportOptions): Bucket | undefined {
+    const existing = options.memoryManager?.findChunk(originalId);
+    if (!existing) return undefined;
 
-    if (compress) {
-      await pipeline(
-        Readable.from(jsonData),
-        createGzip(),
-        createWriteStream(outputPath)
-      );
-    } else {
-      await fs.promises.writeFile(outputPath, jsonData);
+    const policy = options.onConflict ?? 'skip';
+    const isMarker = isTombstone(chunk);
+    const wasErased = isTombstone(existing.chunk);
+    if (wasErased && !isMarker && !options.reviveErased) {
+      throw new SkipRecord('The stored chunk with this id was erased; set reviveErased to import it under a new id');
     }
-
-    const stats = await fs.promises.stat(outputPath);
-    return stats.size;
+    if (!isMarker && (wasErased || policy === 'new-id')) {
+      rename(chunk, originalId);
+      return undefined;
+    }
+    if (policy !== 'replace') {
+      throw new SkipRecord('A chunk with this id is already stored');
+    }
+    if (isDeleted(existing.chunk)) {
+      throw new SkipRecord('The stored chunk with this id is already deleted');
+    }
+    if (isOnLegalHold(existing.chunk)) {
+      throw new SkipRecord('The stored chunk with this id is on legal hold');
+    }
+    return options.bucketName || options.bucketDomain ? undefined : existing.bucket;
   }
 
-  /**
-   * Export chunks as JSONL
-   *
-   * @param chunks - The chunks to export
-   * @param outputPath - The output file path
-   * @param compress - Whether to compress the output
-   * @returns The size of the exported file
-   */
-  private async exportAsJSONL(chunks: Chunk[], outputPath: string, compress?: boolean): Promise<number> {
-    const jsonlData = chunks.map(chunk => JSON.stringify(chunk)).join('\n');
-
-    if (compress) {
-      await pipeline(
-        Readable.from(jsonlData),
-        createGzip(),
-        createWriteStream(outputPath)
-      );
-    } else {
-      await fs.promises.writeFile(outputPath, jsonlData);
-    }
-
-    const stats = await fs.promises.stat(outputPath);
-    return stats.size;
-  }
-
-  /**
-   * Export chunks as CSV
-   *
-   * @param chunks - The chunks to export
-   * @param outputPath - The output file path
-   * @param compress - Whether to compress the output
-   * @returns The size of the exported file
-   */
-  private async exportAsCSV(chunks: Chunk[], outputPath: string, compress?: boolean): Promise<number> {
-    // Define CSV headers
-    const headers = [
-      'id',
-      'content',
-      'domain',
-      'timestamp',
-      'source',
-      'tags',
-      'embedding',
-      'summaries',
-    ];
-
-    // Convert chunks to CSV rows
-    const rows = chunks.map(chunk => {
-      return [
-        chunk.id,
-        this.escapeCSV(chunk.content),
-        chunk.metadata.domain,
-        chunk.metadata.timestamp,
-        chunk.metadata.source || '',
-        Array.isArray(chunk.metadata.tags) ? chunk.metadata.tags.join('|') : '',
-        chunk.embedding.join('|'),
-        chunk.summaries.map(summary => `${summary.level}:${summary.content}`).join('||'),
-      ];
-    });
-
-    // Create CSV content
-    const csvContent = [
-      headers.join(','),
-      ...rows.map(row => row.join(','))
-    ].join('\n');
-
-    if (compress) {
-      await pipeline(
-        Readable.from(csvContent),
-        createGzip(),
-        createWriteStream(outputPath)
-      );
-    } else {
-      await fs.promises.writeFile(outputPath, csvContent);
-    }
-
-    const stats = await fs.promises.stat(outputPath);
-    return stats.size;
-  }
-
-  /**
-   * Import chunks from JSON
-   *
-   * @param inputPath - The input file path
-   * @param decompress - Whether to decompress the input
-   * @returns The imported chunks
-   */
-  private async importFromJSON(inputPath: string, decompress?: boolean): Promise<Chunk[]> {
-    let jsonData: string;
-
-    if (decompress) {
-      // Create a temporary file to store the decompressed data
-      const tempPath = `${inputPath}.temp`;
-
-      await pipeline(
-        createReadStream(inputPath),
-        createGunzip(),
-        createWriteStream(tempPath)
-      );
-
-      jsonData = await fs.promises.readFile(tempPath, 'utf-8');
-
-      // Clean up temporary file
-      await fs.promises.unlink(tempPath);
-    } else {
-      jsonData = await fs.promises.readFile(inputPath, 'utf-8');
-    }
-
-    return JSON.parse(jsonData) as Chunk[];
-  }
-
-  /**
-   * Import chunks from JSONL
-   *
-   * @param inputPath - The input file path
-   * @param decompress - Whether to decompress the input
-   * @returns The imported chunks
-   */
-  private async importFromJSONL(inputPath: string, decompress?: boolean): Promise<Chunk[]> {
-    let jsonlData: string;
-
-    if (decompress) {
-      // Create a temporary file to store the decompressed data
-      const tempPath = `${inputPath}.temp`;
-
-      await pipeline(
-        createReadStream(inputPath),
-        createGunzip(),
-        createWriteStream(tempPath)
-      );
-
-      jsonlData = await fs.promises.readFile(tempPath, 'utf-8');
-
-      // Clean up temporary file
-      await fs.promises.unlink(tempPath);
-    } else {
-      jsonlData = await fs.promises.readFile(inputPath, 'utf-8');
-    }
-
-    return jsonlData
-      .split('\n')
-      .filter(line => line.trim())
-      .map(line => JSON.parse(line) as Chunk);
-  }
-
-  /**
-   * Import chunks from CSV
-   *
-   * @param inputPath - The input file path
-   * @param decompress - Whether to decompress the input
-   * @returns The imported chunks
-   */
-  private async importFromCSV(inputPath: string, decompress?: boolean): Promise<Chunk[]> {
-    let csvData: string;
-
-    if (decompress) {
-      // Create a temporary file to store the decompressed data
-      const tempPath = `${inputPath}.temp`;
-
-      await pipeline(
-        createReadStream(inputPath),
-        createGunzip(),
-        createWriteStream(tempPath)
-      );
-
-      csvData = await fs.promises.readFile(tempPath, 'utf-8');
-
-      // Clean up temporary file
-      await fs.promises.unlink(tempPath);
-    } else {
-      csvData = await fs.promises.readFile(inputPath, 'utf-8');
-    }
-
-    const lines = csvData.split('\n');
-    const headers = lines[0].split(',');
-
-    return lines.slice(1).filter(line => line.trim()).map(line => {
-      const values = this.parseCSVLine(line);
-
-      const chunk: Chunk = {
-        id: values[0],
-        content: values[1],
-        embedding: values[6] ? values[6].split('|').map(Number) : [],
-        metadata: {
-          id: values[0],
-          domain: values[2],
-          timestamp: values[3],
-          source: values[4],
-          tags: values[5] ? values[5].split('|') : [],
-        },
-        summaries: values[7] ? values[7].split('||').map(summary => {
-          const [levelStr, content] = summary.split(':', 2);
-          return {
-            level: parseInt(levelStr, 10) || 0,
-            content: content || summary, // If no level found, use the whole string as content
-            concepts: []
-          };
-        }) : [],
-        memory: {
-          weight: 1,
-          lastAccessedAt: values[3] || new Date().toISOString(),
-          accessCount: 0,
-          decayRate: 0.01,
-        },
-      };
-
-      return chunk;
-    });
-  }
-
-  /**
-   * Escape a string for CSV
-   *
-   * @param str - The string to escape
-   * @returns The escaped string
-   */
-  private escapeCSV(str: string): string {
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-      return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
-  }
-
-  /**
-   * Parse a CSV line
-   *
-   * @param line - The CSV line to parse
-   * @returns The parsed values
-   */
-  private parseCSVLine(line: string): string[] {
-    const result: string[] = [];
-    let current = '';
-    let inQuotes = false;
-
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-
-      if (char === '"') {
-        if (i < line.length - 1 && line[i + 1] === '"') {
-          // Double quotes inside quotes
-          current += '"';
-          i++;
-        } else {
-          // Toggle quotes
-          inQuotes = !inQuotes;
-        }
-      } else if (char === ',' && !inQuotes) {
-        // End of field
-        result.push(current);
-        current = '';
-      } else {
-        // Normal character
-        current += char;
+  private async generateMissingParts(chunk: Chunk, options: ImportOptions): Promise<void> {
+    if (!isValidEmbedding(chunk.embedding)) {
+      try {
+        chunk.embedding = await options.embeddingFunction!(chunk.content);
+      } catch (error) {
+        throw new Error(`Failed to generate embedding for chunk ${chunk.id}: ${(error as Error).message}`, { cause: error });
+      }
+      if (!isValidEmbedding(chunk.embedding)) {
+        throw new Error(`Failed to generate embedding for chunk ${chunk.id}: the result was empty or invalid`);
       }
     }
 
-    // Add the last field
-    result.push(current);
-
-    return result;
+    if (options.generateSummaries) {
+      try {
+        chunk.summaries = await options.summarizationEngine!.summarize(chunk.content, options.summaryLevels);
+      } catch (error) {
+        throw new Error(`Failed to generate summaries for chunk ${chunk.id}: ${(error as Error).message}`, { cause: error });
+      }
+    }
   }
+
+  private async store(bucket: Bucket, chunk: Chunk, { options, result }: ImportRun): Promise<Chunk> {
+    try {
+      return await options.memoryManager!.addAndStoreChunk(bucket, chunk, options.preferredTier ?? StorageTier.LOCAL);
+    } catch (error) {
+      result.storageFailures.push({ chunkId: chunk.id, error: error as Error });
+      throw new Error(`Failed to persist imported chunk ${chunk.id}: ${(error as Error).message}`, { cause: error });
+    }
+  }
+
+  /** The bucket a chunk came from if it still exists, else one with the wanted name and domain. */
+  private getOrCreateBucket(metadata: Metadata, { options, createdBuckets }: ImportRun): Bucket {
+    const memoryManager = options.memoryManager!;
+    const buckets = Array.from(memoryManager.getBuckets().values());
+    const name = options.bucketName || (typeof metadata.bucketName === 'string' && metadata.bucketName) || DEFAULT_BUCKET_NAME;
+    const domain = options.bucketDomain || metadata.domain || DEFAULT_DOMAIN;
+    const matches = (bucket: Bucket) => bucket.getName() === name && bucket.getDomain() === domain;
+
+    const existing = buckets.flatMap(bucket => bucket.selfAndDescendants())
+      .find(bucket => bucket.getId() === metadata.bucketId && matches(bucket))
+      ?? buckets.find(matches);
+    if (existing) return existing;
+
+    const created = memoryManager.createBucket({ name, domain, description: `Imported bucket for ${name} (${domain})` });
+    createdBuckets.set(created.getId(), created);
+    return created;
+  }
+}
+
+// --- Chunks -----------------------------------------------------------------
+
+function isValidEmbedding(embedding: unknown): embedding is number[] {
+  return Array.isArray(embedding) && embedding.length > 0 && embedding.every(value => Number.isFinite(value));
+}
+
+function rename(chunk: Chunk, originalId: string): void {
+  if (chunk.id !== originalId) return;
+  chunk.id = randomUUID();
+  chunk.metadata.id = chunk.id;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Turn an untrusted record into a chunk with complete metadata, or throw
+ * {@link SkipRecord}. The hash is checked first, against exactly what the file holds.
+ */
+function parseChunk(value: unknown, allowHashMismatch = false): Chunk {
+  if (!isPlainObject(value)) throw new SkipRecord('Record is not a chunk object');
+  const { id, content, metadata, summaries = [], embedding = [], memory, hierarchy } = value;
+  if (typeof id !== 'string' || id.length === 0) throw new SkipRecord('Chunk has no string id');
+  if (typeof content !== 'string' || content.length === 0) throw new SkipRecord('Chunk has no string content');
+  if (!isPlainObject(metadata)) throw new SkipRecord('Chunk has no metadata object');
+  if (!Array.isArray(summaries) || !summaries.every(summary => isPlainObject(summary) && typeof summary.content === 'string')) {
+    throw new SkipRecord('Chunk summaries must be an array of summary objects');
+  }
+  if (!Array.isArray(embedding)) throw new SkipRecord('Chunk embedding must be an array');
+
+  const raw = { id, content, embedding, metadata, summaries } as unknown as Chunk;
+  const { hash, ...rest } = metadata;
+  if (hash !== undefined && !allowHashMismatch && !matchesHash(raw, hash as string)) {
+    throw new SkipRecord('Chunk does not match its hash: it was changed after it was exported');
+  }
+
+  const { timestamp, expiresAt } = rest;
+  for (const [name, date] of Object.entries({ timestamp, expiresAt })) {
+    if (date !== undefined && (typeof date !== 'string' || Number.isNaN(Date.parse(date)))) {
+      throw new SkipRecord(`Chunk has an invalid ${name}`);
+    }
+  }
+
+  return {
+    id,
+    content,
+    embedding: embedding as number[],
+    metadata: {
+      ...rest,
+      id: typeof rest.id === 'string' && rest.id ? rest.id : id,
+      timestamp: (timestamp as string | undefined) ?? new Date().toISOString(),
+      domain: typeof rest.domain === 'string' ? rest.domain : '',
+      source: typeof rest.source === 'string' && rest.source ? rest.source : 'import',
+      tags: Array.isArray(rest.tags) ? rest.tags.filter((tag): tag is string => typeof tag === 'string') : [],
+    },
+    summaries: (summaries as Partial<ChunkSummary>[]).map(summary => ({
+      ...summary,
+      level: Number.isFinite(summary.level) ? summary.level! : 0,
+      content: summary.content!,
+      concepts: Array.isArray(summary.concepts) ? summary.concepts : [],
+    })),
+    ...(isPlainObject(memory) ? { memory: memory as unknown as Chunk['memory'] } : {}),
+    ...(isPlainObject(hierarchy) ? { hierarchy: hierarchy as unknown as Chunk['hierarchy'] } : {}),
+  };
+}
+
+// --- File formats -----------------------------------------------------------
+
+function hasGzipExtension(filePath: string): boolean {
+  return path.extname(filePath).toLowerCase() === '.gz';
+}
+
+function resolveFormat(format: ExportFormat | undefined, filePath: string): ExportFormat | undefined {
+  if (format) return format;
+  const name = hasGzipExtension(filePath) ? filePath.slice(0, -'.gz'.length) : filePath;
+  const extension = path.extname(name).toLowerCase().slice(1);
+  return Object.values(ExportFormat).find(known => known === extension);
+}
+
+/**
+ * Lone surrogates (left by text cut in the middle of an emoji) have no UTF-8
+ * form: JSON escapes them, but raw CSV text cannot represent them.
+ */
+function wellFormed(text: string): string {
+  return text.replace(/\p{Surrogate}/gu, '\uFFFD');
+}
+
+function serialize(chunks: Chunk[], format: ExportFormat): Buffer {
+  let header = '';
+  let separator = '\n';
+  let footer = '';
+  let toText: (chunk: Chunk) => string = chunk => JSON.stringify(chunk);
+  if (format === ExportFormat.JSON) {
+    header = '[\n';
+    separator = ',\n';
+    footer = '\n]\n';
+  } else if (format === ExportFormat.CSV) {
+    header = CSV_COLUMNS.join(',') + CSV_NEWLINE;
+    separator = CSV_NEWLINE;
+    toText = chunkToCsvRow;
+  }
+
+  // Encoded in batches: a large store does not fit in a single string.
+  const buffers = [Buffer.from(header)];
+  for (let start = 0; start < chunks.length; start += EXPORT_CHUNKS_PER_BUFFER) {
+    const batch = chunks.slice(start, start + EXPORT_CHUNKS_PER_BUFFER).map(toText).join(separator);
+    buffers.push(Buffer.from((start > 0 ? separator : '') + batch));
+  }
+  buffers.push(Buffer.from(footer));
+  return Buffer.concat(buffers);
+}
+
+async function readRecords(options: ImportOptions): Promise<ParsedRecord[]> {
+  const { inputPath } = options;
+  const format = resolveFormat(options.format, inputPath);
+  if (!format) {
+    throw new Error(`Unsupported import format: ${path.basename(inputPath)} (expected .json, .jsonl or .csv, optionally with .gz)`);
+  }
+  if (!(await pathExists(inputPath))) {
+    throw new Error(`Input file not found: ${inputPath}`);
+  }
+
+  const text = readText(inputPath, options.decompress ?? hasGzipExtension(inputPath));
+  switch (format) {
+    case ExportFormat.JSON:
+      return readJson(text);
+    case ExportFormat.JSONL:
+      return readJsonLines(text);
+    case ExportFormat.CSV:
+      return readCsv(text);
+    default:
+      throw new Error(`Unsupported import format: ${format}`);
+  }
+}
+
+/** Stream a file as UTF-8 text, without its byte order mark. */
+async function* readText(filePath: string, decompress: boolean): AsyncGenerator<string> {
+  const file = createReadStream(filePath);
+  let source: Readable = file;
+  if (decompress) {
+    const gunzip = createGunzip();
+    // Errors on either side surface through the stream being read.
+    pipeline(file, gunzip).catch(() => {});
+    source = gunzip;
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decode = (data?: Buffer): string => {
+    try {
+      return data ? decoder.decode(data, { stream: true }) : decoder.decode();
+    } catch {
+      throw new Error('The file is not valid UTF-8 text');
+    }
+  };
+  for await (const data of source) yield decode(data as Buffer);
+  yield decode();
+}
+
+/** JSON.parse whose error does not quote the text, which may be memory content. */
+function parseJson(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new SyntaxError(`${what} is not valid JSON`);
+  }
+}
+
+async function readJson(text: AsyncIterable<string>): Promise<ParsedRecord[]> {
+  let content = '';
+  for await (const part of text) content += part;
+  const parsed = parseJson(content, 'The file');
+  if (!Array.isArray(parsed)) {
+    throw new Error('The file must contain a JSON array of chunks');
+  }
+  return parsed.map(value => ({ value }));
+}
+
+async function readJsonLines(text: AsyncIterable<string>): Promise<ParsedRecord[]> {
+  const records: ParsedRecord[] = [];
+  let line = 0;
+  const addLine = (content: string) => {
+    line++;
+    if (!content.trim()) return;
+    try {
+      records.push({ line, value: parseJson(content, 'The line') });
+    } catch (error) {
+      records.push({ line, error: (error as Error).message });
+    }
+  };
+
+  let rest = '';
+  for await (const part of text) {
+    const lines = (rest + part).split('\n');
+    rest = lines.pop()!;
+    lines.forEach(addLine);
+  }
+  addLine(rest);
+  return records;
+}
+
+// --- CSV --------------------------------------------------------------------
+
+const CSV_NEWLINE = '\r\n';
+
+/** Metadata shown in columns of their own; all other metadata is in `metadata`. */
+const CSV_METADATA_COLUMNS = ['domain', 'timestamp', 'source'] as const;
+
+/**
+ * The first eight columns are those of earlier versions, which had no
+ * `metadata` column and joined lists with `|` instead of writing JSON.
+ */
+const CSV_COLUMNS = [
+  'id', 'content', ...CSV_METADATA_COLUMNS, 'tags', 'embedding', 'summaries', 'metadata', 'memory', 'hierarchy',
+] as const;
+
+type CsvValues = Partial<Record<string, string>>;
+
+function chunkToCsvRow(chunk: Chunk): string {
+  const { tags, ...metadata } = chunk.metadata as Record<string, unknown>;
+  const values: CsvValues = {
+    id: chunk.id,
+    content: chunk.content,
+    embedding: JSON.stringify(chunk.embedding),
+    summaries: JSON.stringify(chunk.summaries),
+    memory: chunk.memory && JSON.stringify(chunk.memory),
+    hierarchy: chunk.hierarchy && JSON.stringify(chunk.hierarchy),
+  };
+  if (Array.isArray(tags)) values.tags = JSON.stringify(tags);
+  else metadata.tags = tags;
+  for (const column of CSV_METADATA_COLUMNS) {
+    const value = metadata[column];
+    // An empty cell means "not set", so anything a cell cannot tell apart from
+    // that (or cannot represent) stays in the metadata JSON.
+    if (typeof value === 'string' && value !== '' && value === wellFormed(value)) {
+      values[column] = value;
+      delete metadata[column];
+    }
+  }
+  values.metadata = JSON.stringify(metadata);
+  return CSV_COLUMNS.map(column => `"${(values[column] ?? '').replace(/"/g, '""')}"`).join(',');
+}
+
+function csvRowToChunk(values: CsvValues): unknown {
+  const json = (column: string): unknown =>
+    values[column] ? parseJson(values[column]!, `Column "${column}"`) : undefined;
+
+  const columns: Record<string, unknown> = {};
+  for (const column of CSV_METADATA_COLUMNS) {
+    if (values[column]) columns[column] = values[column];
+  }
+
+  if (values.metadata === undefined) {
+    return {
+      id: values.id,
+      content: values.content,
+      embedding: values.embedding ? values.embedding.split('|').map(Number) : [],
+      metadata: { ...columns, id: values.id, tags: values.tags ? values.tags.split('|') : [] },
+      summaries: values.summaries ? values.summaries.split('||').map(parseLegacySummary) : [],
+    };
+  }
+
+  const metadata = json('metadata') ?? {};
+  if (!isPlainObject(metadata)) throw new Error('Column "metadata" must be a JSON object');
+  const tags = json('tags');
+  return {
+    id: values.id,
+    content: values.content,
+    embedding: json('embedding'),
+    metadata: { ...metadata, ...columns, ...(tags === undefined ? {} : { tags }) },
+    summaries: json('summaries'),
+    memory: json('memory'),
+    hierarchy: json('hierarchy'),
+  };
+}
+
+function parseLegacySummary(summary: string): ChunkSummary {
+  const match = /^(\d+):([\s\S]*)$/.exec(summary);
+  return match
+    ? { level: Number(match[1]), content: match[2], concepts: [] }
+    : { level: 0, content: summary, concepts: [] };
+}
+
+async function readCsv(text: AsyncIterable<string>): Promise<ParsedRecord[]> {
+  let header: string[] | undefined;
+  const records: ParsedRecord[] = [];
+
+  for await (const row of parseCsvRows(text)) {
+    if (!header) {
+      if (row.error) throw new Error(`Invalid CSV header: ${row.error}`);
+      header = row.cells.map(cell => cell.trim());
+      const missing = ['id', 'content'].filter(column => !header!.includes(column));
+      if (missing.length > 0) throw new Error(`The CSV header has no ${missing.join(' or ')} column`);
+      continue;
+    }
+
+    const { line, cells } = row;
+    if (row.error) {
+      records.push({ line, error: row.error });
+    } else if (cells.length !== header.length) {
+      records.push({ line, error: `Row has ${cells.length} fields, expected ${header.length}` });
+    } else {
+      try {
+        records.push({ line, value: csvRowToChunk(Object.fromEntries(header.map((name, i) => [name, cells[i]]))) });
+      } catch (error) {
+        records.push({ line, error: (error as Error).message });
+      }
+    }
+  }
+
+  if (!header) throw new Error('The CSV file is empty');
+  return records;
+}
+
+interface CsvRow {
+  line: number;
+  cells: string[];
+  error?: string;
+}
+
+/**
+ * RFC 4180 parser: quoted fields may contain commas, newlines and doubled
+ * quotes; rows end in LF or CRLF; blank lines are ignored.
+ */
+async function* parseCsvRows(text: AsyncIterable<string>): AsyncGenerator<CsvRow> {
+  let state: 'start' | 'plain' | 'quoted' | 'quote-in-quoted' = 'start';
+  let line = 1;
+  let cell = '';
+  let row: CsvRow = { line, cells: [] };
+
+  const endCell = () => {
+    row.cells.push(cell);
+    cell = '';
+    state = 'start';
+  };
+  /** Finish the row; undefined for a blank line. */
+  const endRow = (): CsvRow | undefined => {
+    // The CR of a CRLF row ending; anywhere else a CR is data.
+    if (state === 'plain' && cell.endsWith('\r')) cell = cell.slice(0, -1);
+    const blank = state !== 'quote-in-quoted' && row.cells.length === 0 && cell === '';
+    endCell();
+    const finished = row;
+    row = { line, cells: [] };
+    return blank ? undefined : finished;
+  };
+
+  for await (const part of text) {
+    for (const char of part) {
+      if (char === '\n') line++;
+
+      if (state === 'quoted') {
+        if (char === '"') state = 'quote-in-quoted';
+        else cell += char;
+      } else if (state === 'quote-in-quoted' && char === '"') {
+        cell += '"';
+        state = 'quoted';
+      } else if (char === ',') {
+        endCell();
+      } else if (char === '\n') {
+        const finished = endRow();
+        if (finished) yield finished;
+      } else if (state === 'quote-in-quoted') {
+        if (char !== '\r') {
+          row.error ??= 'Unexpected text after a closing quote';
+          state = 'plain';
+        }
+      } else if (state === 'start' && char === '"') {
+        state = 'quoted';
+      } else {
+        cell += char;
+        state = 'plain';
+      }
+    }
+  }
+
+  if (state === 'quoted') row.error ??= 'A quoted field is never closed';
+  const last = endRow();
+  if (last) yield last;
 }
 
 // Export the singleton instance
 export const dataPortabilityManager = DataPortabilityManager.getInstance();
 
-/**
- * Utility function to export chunks
- *
- * @param chunks - The chunks to export
- * @param options - The export options
- * @returns The export result
- */
+/** Export chunks to a file. See {@link DataPortabilityManager.exportChunks}. */
 export function exportChunks(chunks: Chunk[], options: ExportOptions): Promise<ExportResult> {
   return dataPortabilityManager.exportChunks(chunks, options);
 }
 
-/**
- * Utility function to import chunks
- *
- * @param options - The import options
- * @returns The import result
- */
+/** Import chunks from a file. See {@link DataPortabilityManager.importChunks}. */
 export function importChunks(options: ImportOptions): Promise<ImportResult> {
   return dataPortabilityManager.importChunks(options);
 }

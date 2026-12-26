@@ -5,23 +5,97 @@
  * large amounts of contextual information across various storage tiers.
  */
 
+import { OpenAI } from 'openai';
+import os from 'os';
+import path from 'path';
+import type { JsonWebKey } from 'crypto';
+import { CategorizationThresholds, categoryKey } from './categorization/models/CategoryModel.js';
+import { PromptCategorizer } from './categorization/PromptCategorizer.js';
+import { Bucket } from './core/Bucket.js';
+import { definedProps } from './core/ChunkUtils.js';
+import type { HierarchicalRetrieverOptions } from './core/HierarchicalRetriever.js';
+import { DeterministicMemoryExtractor } from './core/MemoryExtractor.js';
+import { ChunkMetadataInput, MemoryManager, MemorySet } from './core/MemoryManager.js';
+import type { MemoryAlert, MemoryMonitorConfig, MemoryStats } from './core/MemoryMonitor.js';
+import { ProfileMemoryExtractor } from './core/ProfileMemoryExtractor.js';
+import type { ProfileMemoryInput } from './core/ProfileStore.js';
+import {
+  Chunk,
+  EmbeddingFunction,
+  ExtractedMemory,
+  MemoryExtractor,
+  MemoryFeedback,
+  MemoryMutationOptions,
+  MemoryMutationResult,
+  MemoryQuery,
+  Metadata,
+  ProfileMemory,
+  SearchResult,
+  StorageTier,
+  UserProfileMemory,
+  UserProfilePrivacySettings,
+  UserProfileSnippet,
+} from './core/types.js';
+import type { GovernanceReceipt } from './governance/GovernanceReceipts.js';
+import { GoogleDriveCredentials, GoogleDriveProvider } from './providers/GoogleDriveProvider.js';
+import { LocalStorageProvider } from './providers/LocalStorageProvider.js';
+import type { StorageProvider } from './providers/StorageProvider.js';
+import { ChatCompletionClient, SummarizationEngine, SummarizationEngineOptions } from './summarization/SummarizationEngine.js';
+import * as backups from './utils/BackupManager.js';
+import * as portability from './utils/DataPortability.js';
+import * as indexes from './utils/IndexManager.js';
+import { integrityVerifier, VerificationResult } from './utils/IntegrityVerifier.js';
+
 // Core components
-export { MemoryManager } from './core/MemoryManager.js';
+export {
+  MemoryManager,
+  type ChunkMetadataInput,
+  type MemoryManagerOptions,
+  type MemorySet,
+  type SearchMemoryOptions,
+} from './core/MemoryManager.js';
 export { Bucket } from './core/Bucket.js';
 export { VectorStore } from './core/VectorStore.js';
 export { HierarchicalRetriever, type HierarchicalRetrieverOptions } from './core/HierarchicalRetriever.js';
 export { ProfileMemoryExtractor, type ProfileMemoryExtractorOptions, type ProfileExtractionInput } from './core/ProfileMemoryExtractor.js';
-export { MemoryMonitor, type MemoryAlert } from './core/MemoryMonitor.js';
-export { DeterministicMemoryExtractor, extractedMemoryJsonSchema } from './core/MemoryExtractor.js';
+export type { ProfileMemoryInput } from './core/ProfileStore.js';
+export {
+  MemoryMonitor,
+  type MemoryAlert,
+  type MemoryAlertSeverity,
+  type MemoryMonitorConfig,
+  type MemoryMonitorSources,
+  type MemoryStats,
+} from './core/MemoryMonitor.js';
+export {
+  DeterministicMemoryExtractor,
+  extractedMemoryJsonSchema,
+  type DeterministicMemoryExtractorOptions,
+} from './core/MemoryExtractor.js';
+export * from './core/NegationAwareRetrieval.js';
 export * from './core/types.js';
 
+// Governance
+export * from './governance/GovernanceReceipts.js';
+export * from './utils/MemorySafety.js';
+
 // Storage providers
-export { StorageProvider } from './providers/StorageProvider.js';
-export { LocalStorageProvider } from './providers/LocalStorageProvider.js';
-export { GoogleDriveProvider } from './providers/GoogleDriveProvider.js';
+export type { StorageProvider } from './providers/StorageProvider.js';
+export { LocalStorageProvider, type LocalStorageProviderOptions } from './providers/LocalStorageProvider.js';
+export {
+  GoogleDriveProvider,
+  type GoogleDriveCredentials,
+  type GoogleDriveProviderOptions,
+} from './providers/GoogleDriveProvider.js';
 
 // Summarization
-export { SummarizationEngine } from './summarization/SummarizationEngine.js';
+export {
+  MAX_SUMMARY_LEVEL,
+  SummarizationEngine,
+  type ChatCompletionClient,
+  type ChatCompletionRequest,
+  type SummarizationEngineOptions,
+} from './summarization/SummarizationEngine.js';
 
 // Utilities
 export * from './utils/ErrorHandler.js';
@@ -32,341 +106,478 @@ export * from './utils/DataPortability.js';
 export * from './utils/IndexManager.js';
 
 // Categorization
-export { PromptCategorizer } from './categorization/PromptCategorizer.js';
+export { PromptCategorizer, type PromptCategorizerOptions } from './categorization/PromptCategorizer.js';
 export * from './categorization/models/CategoryModel.js';
 
 // Re-export OpenAI for convenience
-import { OpenAI } from 'openai';
 export { OpenAI };
 
-// Main class to simplify initialization and configuration
-import path from 'path';
-import os from 'os';
-import { MemoryManager } from './core/MemoryManager.js';
-import { Bucket } from './core/Bucket.js';
-import { SummarizationEngine } from './summarization/SummarizationEngine.js';
-import { GoogleDriveProvider } from './providers/GoogleDriveProvider.js';
-import { Chunk, ChunkLocation, ExtractedMemory, MemoryExtractor, MemoryFeedback, Metadata, StorageTier, UserProfileMemory, UserProfilePrivacySettings, UserProfileSnippet, MemoryQuery, ProfileMemory, Vector } from './core/types.js';
-import { DeterministicMemoryExtractor } from './core/MemoryExtractor.js';
-import { ProfileMemoryExtractor } from './core/ProfileMemoryExtractor.js';
-import { PromptCategorizer } from './categorization/PromptCategorizer.js';
-import { isRetrievable } from './utils/MemorySafety.js';
+/** Learning and caching settings for the prompt categorizer. */
+export interface CategorizerOptions {
+  cacheSize?: number;
+  /** Milliseconds a cached categorization stays valid. */
+  cacheExpiration?: number;
+  enableLearning?: boolean;
+  /** Scores (0 to 1) below which a match is ignored. */
+  defaultThresholds?: Partial<CategorizationThresholds>;
+}
+
+export interface InfiniteContextOptions {
+  /** Directory of the memory store. Defaults to `~/.infinite-context`. */
+  basePath?: string;
+  /** Supplies embeddings and LLM summaries unless the options below do. */
+  openai?: OpenAI;
+  /** Turns text into vectors. Takes precedence over `openai`. */
+  embeddingFunction?: EmbeddingFunction;
+  /** OpenAI-compatible chat client for summaries. Takes precedence over `openai`. */
+  llmClient?: ChatCompletionClient;
+  /** Embedding model used with `openai`. Defaults to `text-embedding-3-small`. */
+  embeddingModel?: string;
+  /** Chat model used for summaries. */
+  llmModel?: string;
+  /** Limits for summary requests, and a callback for when one fails. */
+  summarizerOptions?: Omit<SummarizationEngineOptions, 'model'>;
+  /** Decides how prompts and outputs are filed. Defaults to {@link DeterministicMemoryExtractor}. */
+  memoryExtractor?: MemoryExtractor;
+  categorizerOptions?: CategorizerOptions;
+  /** Profile privacy settings. When given, they replace the ones saved with the store. */
+  profileMemory?: Partial<UserProfilePrivacySettings>;
+  /** Connect Google Drive during `initialize()`. */
+  googleDriveCredentials?: GoogleDriveCredentials;
+  /** Additional storage providers, connected during `initialize()`. */
+  storageProviders?: StorageProvider[];
+}
+
+export interface InitializeOptions {
+  /** Defaults to whether Google Drive credentials were given. */
+  addGoogleDrive?: boolean;
+  googleDriveCredentials?: GoogleDriveCredentials;
+  enableMemoryMonitoring?: boolean;
+  memoryMonitoringConfig?: Partial<Omit<MemoryMonitorConfig, 'alertCallback'>>;
+  /** Defaults to whether an embedding function is available. */
+  initializeCategorizer?: boolean;
+  categorizerOptions?: CategorizerOptions;
+}
+
+/** Options shared by the methods that store a memory. */
+interface StoreOptions {
+  metadata?: ChunkMetadataInput;
+  retentionPolicy?: Metadata['retentionPolicy'];
+  expiresAt?: string;
+  sensitivity?: Metadata['sensitivity'];
+  summarize?: boolean;
+  preferredTier?: StorageTier;
+  /** Also extract durable profile facts from what the user wrote. */
+  extractProfile?: boolean;
+  /** Recorded on the memory, so that it can be listed, exported and erased by user. */
+  userId?: string;
+  episodeId?: string;
+  traceId?: string;
+}
+
+export interface StoreContentOptions extends StoreOptions {
+  bucketName?: string;
+  bucketDomain?: string;
+}
+
+export interface StorePromptOptions extends StoreOptions {
+  /** Store in this bucket instead, and teach the categorizer the correction. */
+  overrideBucket?: { name: string; domain: string };
+}
+
+export interface RetrieveOptions {
+  /** Only search buckets with this name, at any depth, and everything below them. */
+  bucketName?: string;
+  /** Only search buckets of this domain, at any depth, and everything below them. */
+  bucketDomain?: string;
+  /** Defaults to 10. */
+  maxResults?: number;
+  /** Defaults to 0.7. Suitable values depend on the embedding model. */
+  minScore?: number;
+  /** Ignored when a bucket filter is given: those buckets are searched exactly. */
+  retrievalMode?: 'flat' | 'hierarchical';
+  hierarchicalOptions?: HierarchicalRetrieverOptions;
+  /** Attach matching profile snippets to every result. */
+  includeProfiles?: boolean;
+  /** Whose profile snippets to include. Does not filter the results. */
+  userId?: string;
+  maxProfileSnippets?: number;
+}
+
+const DEFAULT_MIN_SCORE = 0.7;
+const DEFAULT_MAX_RESULTS = 10;
 
 /**
- * Main InfiniteContext class that provides a simplified API for using the system
+ * Main InfiniteContext class that provides a simplified API for using the system.
+ *
+ * Changes are written in the background. Await {@link flush} to be sure that
+ * they (erasures in particular) are on disk, and {@link shutdown} before exiting.
+ * Only one instance may use a `basePath` at a time.
  */
 export class InfiniteContext {
+  private readonly basePath: string;
+  private readonly embeddingFunction?: EmbeddingFunction;
+  private readonly summarizationEngine: SummarizationEngine;
+  private readonly memoryExtractor: MemoryExtractor;
+  private readonly profileExtractor: ProfileMemoryExtractor;
+  private readonly alertHandlers: Array<(alert: MemoryAlert) => void> = [];
+  private readonly storageProviders: StorageProvider[];
   private memoryManager: MemoryManager;
-  private summarizationEngine: SummarizationEngine;
   private promptCategorizer?: PromptCategorizer;
-  private embeddingFunction?: (text: string) => Promise<Vector>;
-  private memoryExtractor: MemoryExtractor;
-  private profileExtractor: ProfileMemoryExtractor;
-  private embeddingModel?: any;
-  private llmModel?: any;
+  /** Set once initialized: how to open the store again. */
+  private initializedWith?: InitializeOptions;
 
-  /**
-   * Create a new InfiniteContext instance
-   *
-   * @param options - Configuration options
-   */
-  constructor(options: {
-    basePath?: string;
-    openai?: OpenAI;
-    embeddingModel?: string;
-    llmModel?: string;
-    memoryExtractor?: MemoryExtractor;
-    categorizerOptions?: {
-      cacheSize?: number;
-      cacheExpiration?: number;
-      enableLearning?: boolean;
-    };
-    profileMemory?: Partial<UserProfilePrivacySettings>;
-    googleDriveCredentials?: {
-      clientId: string;
-      clientSecret: string;
-      redirectUri: string;
-      refreshToken: string;
-    };
-  } = {}) {
-    const basePath = options.basePath || path.join(os.homedir(), '.infinite-context');
-
-    // Set up the embedding function if OpenAI is provided
-    let embeddingFunction: ((text: string) => Promise<Vector>) | undefined;
-
-    if (options.openai) {
-      this.embeddingModel = options.embeddingModel || 'text-embedding-3-small';
-      this.llmModel = options.llmModel || 'gpt-3.5-turbo';
-
-      embeddingFunction = async (text: string): Promise<Vector> => {
-        const response = await options.openai!.embeddings.create({
-          model: this.embeddingModel,
-          input: text,
-        });
-
-        return response.data[0].embedding;
-      };
-    }
-    this.embeddingFunction = embeddingFunction;
-
-    // Create the memory extractor
-    this.memoryExtractor = options.memoryExtractor || new DeterministicMemoryExtractor();
-
-    // Create the memory manager
-    this.memoryManager = new MemoryManager({
-      basePath,
-      embeddingFunction
+  constructor(private readonly options: InfiniteContextOptions = {}) {
+    const { openai } = options;
+    this.basePath = options.basePath || path.join(os.homedir(), '.infinite-context');
+    this.embeddingFunction = options.embeddingFunction ?? (openai && createOpenAIEmbedding(openai, options.embeddingModel));
+    this.summarizationEngine = new SummarizationEngine(options.llmClient ?? openai, {
+      ...options.summarizerOptions, model: options.llmModel,
     });
-
-    // Create the summarization engine
-    this.summarizationEngine = new SummarizationEngine(options.openai, { model: this.llmModel });
-
-    // Create the profile memory extractor for durable user-profile extraction.
+    this.memoryExtractor = options.memoryExtractor ?? new DeterministicMemoryExtractor();
     this.profileExtractor = new ProfileMemoryExtractor({ profilePrivacy: options.profileMemory });
-    this.memoryManager.setProfilePrivacy(this.profileExtractor.getProfilePrivacy());
+    this.storageProviders = [...(options.storageProviders ?? [])];
+    this.memoryManager = this.createMemoryManager();
+    if (options.profileMemory) this.memoryManager.setProfilePrivacy(options.profileMemory);
   }
 
-  /**
-   * Initialize the system
-   *
-   * @param options - Initialization options
-   */
-  public async initialize(options: {
-    addGoogleDrive?: boolean;
-    googleDriveCredentials?: {
-      clientId: string;
-      clientSecret: string;
-      redirectUri: string;
-      refreshToken: string;
-    };
-    enableMemoryMonitoring?: boolean;
-    memoryMonitoringConfig?: Partial<{
-      bucketSizeThresholdMB: number;
-      providerCapacityThresholdPercent: number;
-      domainGrowthThresholdPercent: number;
-      monitoringIntervalMs: number;
-    }>;
-    initializeCategorizer?: boolean;
-    categorizerOptions?: {
-      cacheSize?: number;
-      cacheExpiration?: number;
-      enableLearning?: boolean;
-    };
-  } = {}): Promise<void> {
-    // Initialize the memory manager
-    await this.memoryManager.initialize();
-
-    // Add Google Drive provider if requested
-    if (options.addGoogleDrive && options.googleDriveCredentials) {
-      const googleDriveProvider = new GoogleDriveProvider(options.googleDriveCredentials, {
-        id: 'gdrive',
-        name: 'Google Drive',
-      });
-
-      await googleDriveProvider.connect();
-      this.memoryManager.addStorageProvider(googleDriveProvider);
+  private createMemoryManager(): MemoryManager {
+    const manager = new MemoryManager({ basePath: this.basePath, embeddingFunction: this.embeddingFunction });
+    this.alertHandlers.forEach(handler => manager.addAlertHandler(handler));
+    for (const provider of this.storageProviders) {
+      if (!manager.addStorageProvider(provider)) {
+        throw new Error(`More than one storage provider has the ID ${provider.getId()}`);
+      }
     }
-
-    // Start memory monitoring if requested
-    if (options.enableMemoryMonitoring) {
-      this.memoryManager.startMemoryMonitoring();
-
-      // Add default alert handler that logs to console
-      this.memoryManager.addAlertHandler((alert) => {
-        console.log(`[InfiniteContext] Memory Alert: ${alert.message}`);
-        console.log(`Details: ${JSON.stringify(alert.details)}`);
-      });
-    }
-
-    // Initialize the prompt categorizer if requested
-    if (options.initializeCategorizer !== false && this.memoryManager['embeddingFunction']) {
-      const categorizerOptions = options.categorizerOptions || {};
-
-      this.promptCategorizer = new PromptCategorizer(
-        this.memoryManager,
-        {
-          cacheOptions: {
-            maxSize: categorizerOptions.cacheSize || 1000,
-            expirationMs: categorizerOptions.cacheExpiration || 24 * 60 * 60 * 1000, // 24 hours
-          },
-          embeddingFunction: this.memoryManager['embeddingFunction'],
-          enableLearning: categorizerOptions.enableLearning !== false,
-        }
-      );
-      await this.promptCategorizer.initialize();
-
-      console.log('Prompt categorizer initialized');
-    }
+    return manager;
   }
 
+  // --- Lifecycle -----------------------------------------------------------
+
   /**
-   * Store content in the system
-   *
-   * @param content - The content to store
-   * @param options - Storage options
-   * @returns The ID of the created chunk
+   * Open the memory store and connect its storage providers. Rejects, changing
+   * nothing, if the store is damaged or a requested provider cannot be connected.
    */
-  public async storeContent(
-    content: string,
-    options: {
-      bucketName?: string;
-      bucketDomain?: string;
-      metadata?: Partial<Omit<Metadata, 'id' | 'timestamp'>>;
-      retentionPolicy?: Metadata['retentionPolicy'];
-      expiresAt?: string;
-      sensitivity?: Metadata['sensitivity'];
-      summarize?: boolean;
-      preferredTier?: StorageTier;
-      extractProfile?: boolean;
-      userId?: string;
-      episodeId?: string;
-      traceId?: string;
-    } = {}
-  ): Promise<string> {
-    const bucketName = options.bucketName || 'default';
-    const bucketDomain = options.bucketDomain || 'general';
-    const metadata = options.metadata || {};
-    const summarize = options.summarize !== false;
-    const preferredTier = options.preferredTier || StorageTier.LOCAL;
-    const extractProfile = options.extractProfile === true;
-
-    // Find or create the bucket
-    const buckets = this.memoryManager.getBuckets();
-    let bucket = Array.from(buckets.values())
-      .find(b => b.getName() === bucketName && b.getDomain() === bucketDomain);
-
-    if (!bucket) {
-      bucket = this.memoryManager.createBucket({
-        name: bucketName,
-        domain: bucketDomain,
-        description: `Automatically created bucket for ${bucketName} (${bucketDomain})`,
-      });
+  public async initialize(options: InitializeOptions = {}): Promise<void> {
+    if (this.initializedWith) {
+      throw new Error('InfiniteContext is already initialized');
+    }
+    if (options.initializeCategorizer && !this.embeddingFunction) {
+      throw new Error('The prompt categorizer requires an embedding function or an OpenAI client');
     }
 
-    // Create and store the chunk
-    const chunk = await this.memoryManager.createChunk(content, {
-      domain: bucketDomain,
-      source: 'user-input',
-      tags: [],
-      retentionPolicy: options.retentionPolicy,
-      expiresAt: options.expiresAt,
-      sensitivity: options.sensitivity,
-      ...metadata,
-    }, summarize);
-
-    const traceId = options.traceId || (metadata.traceId as string | undefined);
-    let profile: UserProfileMemory | null = null;
-
-    if (extractProfile) {
-      profile = this.profileExtractor.extractProfileMemory({
-        content,
-        userId: options.userId,
-        episodeId: options.episodeId || chunk.id,
-        traceId,
-        timestamp: chunk.metadata.timestamp,
-      });
-
-      if (profile) {
-        chunk.metadata.profileMemoryIds = [profile.id];
-        chunk.metadata.episodeId = options.episodeId || chunk.id;
-        if (traceId) {
-          chunk.metadata.traceId = traceId;
-        }
+    const credentials = options.googleDriveCredentials ?? this.options.googleDriveCredentials;
+    let drive: GoogleDriveProvider | undefined;
+    if (options.addGoogleDrive ?? credentials !== undefined) {
+      if (!credentials) throw new Error('addGoogleDrive requires googleDriveCredentials');
+      drive = new GoogleDriveProvider(credentials);
+      if (!this.memoryManager.addStorageProvider(drive)) {
+        throw new Error(`More than one storage provider has the ID ${drive.getId()}`);
       }
     }
 
-    // Add the chunk to the bucket
-    bucket.addChunk(chunk);
+    try {
+      await this.open(options);
+    } catch (error) {
+      if (drive) this.memoryManager.removeStorageProvider(drive.getId());
+      throw error;
+    }
+    if (drive) this.storageProviders.push(drive);
+    this.initializedWith = options;
+  }
 
-    // Store the chunk in the appropriate storage provider
-    await this.memoryManager.storeChunk(chunk, preferredTier);
-
-    if (profile) {
-      await this.memoryManager.storeUserProfileMemory(profile, preferredTier);
+  private async open(options: InitializeOptions): Promise<void> {
+    await this.memoryManager.initialize();
+    this.syncProfilePrivacy();
+    if (options.enableMemoryMonitoring) {
+      this.memoryManager.startMemoryMonitoring(options.memoryMonitoringConfig);
     }
 
+    if (options.initializeCategorizer !== false && this.embeddingFunction) {
+      const settings = { ...definedProps(this.options.categorizerOptions ?? {}), ...definedProps(options.categorizerOptions ?? {}) };
+      this.promptCategorizer = new PromptCategorizer(this.memoryManager, {
+        cacheOptions: { maxSize: settings.cacheSize ?? 1000, expirationMs: settings.cacheExpiration ?? 24 * 60 * 60 * 1000 },
+        embeddingFunction: this.embeddingFunction,
+        enableLearning: settings.enableLearning !== false,
+        defaultThresholds: settings.defaultThresholds,
+      });
+      await this.promptCategorizer.initialize();
+    }
+  }
+
+  /**
+   * Resolve once every change so far is on disk. Rejects if one is not, in
+   * particular if erased content could not be overwritten yet because its
+   * storage provider is unavailable; the erasure is then retried later.
+   */
+  public async flush(): Promise<void> {
+    await this.memoryManager.flush();
+  }
+
+  /** Flush, stop monitoring and disconnect storage. The instance cannot be used afterwards. */
+  public async shutdown(): Promise<void> {
+    await this.memoryManager.shutdown();
+  }
+
+  /**
+   * The memory manager behind this instance, for direct access to buckets and
+   * providers. Do not keep it: `recoverFromBackup` replaces it.
+   */
+  public getMemoryManager(): MemoryManager {
+    return this.memoryManager;
+  }
+
+  /** Connect and add a storage provider, restoring any memories it already holds. */
+  public async addStorageProvider(provider: StorageProvider): Promise<void> {
+    await this.memoryManager.attachStorageProvider(provider);
+    this.storageProviders.push(provider);
+  }
+
+  // --- Storing -------------------------------------------------------------
+
+  /**
+   * Store content in a bucket, which is created if needed.
+   *
+   * @returns The ID of the created chunk
+   */
+  public async storeContent(content: string, options: StoreContentOptions = {}): Promise<string> {
+    const name = options.bucketName || 'default';
+    const domain = options.bucketDomain || 'general';
+    const chunk = await this.createChunk(content, { source: 'user-input', ...options.metadata, domain }, options);
+    const profile = options.extractProfile ? this.extractProfile(content, chunk, options.userId) : null;
+
+    const bucket = this.findNamedBucket(name, domain) ?? this.memoryManager.createBucket({
+      name,
+      domain,
+      description: `Automatically created bucket for ${name} (${domain})`,
+    });
+    await this.persist(bucket, chunk, profile, options.preferredTier);
     return chunk.id;
   }
 
   /**
-   * Retrieve content from the system based on a query
+   * Store a prompt and its output, categorized automatically.
    *
-   * @param query - The query to search for
-   * @param options - Retrieval options
-   * @returns Matching chunks with their relevance scores
+   * The episode is filed under domain, category and trace. It goes to the bucket
+   * named by `overrideBucket`, else by a `domain` and `category` in the metadata,
+   * else to the one the categorizer matched, else to labels inferred from the
+   * prompt. A custom memory extractor receives these as hints and decides itself.
+   *
+   * @returns The ID of the created chunk
+   */
+  public async storePromptAndOutput(prompt: string, output: string, options: StorePromptOptions = {}): Promise<string> {
+    if (!this.promptCategorizer) {
+      throw new Error('Prompt categorizer is not initialized. Call initialize() with initializeCategorizer: true first.');
+    }
+    const { overrideBucket, metadata = {} } = options;
+    const categorization = await this.promptCategorizer.categorize(prompt, output);
+    const matched = categorization.strategy === 'default'
+      ? undefined
+      : { name: categorization.bucketName, domain: categorization.bucketDomain };
+
+    const hints = {
+      domain: overrideBucket?.domain ?? (metadata.domain || matched?.domain),
+      category: overrideBucket?.name ?? (metadata.category || matched?.name),
+      memoryTrace: metadata.memoryTrace ?? metadata.trace ?? options.traceId ?? metadata.traceId,
+    };
+    const extracted = await this.memoryExtractor.extractMemory({
+      prompt,
+      output,
+      timestamp: new Date().toISOString(),
+      metadata: definedProps({ ...metadata, ...hints, bucketName: hints.category }),
+    });
+    if (!extracted) {
+      throw new Error('Memory extractor did not return an extracted memory payload.');
+    }
+
+    // The default extractor turns hints into slugs; the bucket keeps its real name.
+    const decided = this.memoryExtractor instanceof DeterministicMemoryExtractor
+      ? hints
+      : { domain: overrideBucket?.domain, category: overrideBucket?.name };
+    const memory: ExtractedMemory = {
+      ...extracted,
+      domain: decided.domain ?? extracted.domain,
+      category: decided.category ?? extracted.category,
+      userProfileAttributes: this.allowedAttributes(extracted.userProfileAttributes),
+    };
+    const { domain, category, memoryTrace } = memory;
+
+    const chunk = await this.createChunk(memory.episodeText, {
+      source: 'prompt-output-memory-extraction',
+      ...metadata,
+      tags: Array.from(new Set([category, memoryTrace, ...(metadata.tags ?? [])])),
+      domain,
+      category,
+      memoryTraceId: memoryTrace,
+      prompt,
+      output,
+      extractedMemory: memory,
+      memoryHierarchy: { domain, category, trace: memoryTrace },
+      categorization: {
+        confidence: categorization.confidence,
+        strategy: categorization.strategy,
+        automatic: !overrideBucket,
+      },
+    }, options);
+    const profile = options.extractProfile ? this.extractProfile(prompt, chunk, options.userId) : null;
+
+    const bucket = this.resolveTraceBucket(memory, {
+      category: category !== hints.category,
+      trace: typeof hints.memoryTrace !== 'string',
+    });
+    await this.persist(bucket, chunk, profile, options.preferredTier);
+
+    if (overrideBucket) {
+      const target = categoryKey(overrideBucket.name, overrideBucket.domain);
+      await this.promptCategorizer.updateCategories();
+      this.promptCategorizer.recordFeedback(
+        prompt, output, matched ? categoryKey(matched.name, matched.domain) : target, target
+      );
+    }
+    return chunk.id;
+  }
+
+  private async createChunk(content: string, metadata: ChunkMetadataInput, options: StoreOptions): Promise<Chunk> {
+    const { retentionPolicy, expiresAt, sensitivity, userId, episodeId, traceId } = options;
+    return this.memoryManager.createChunk(content, {
+      ...metadata,
+      ...definedProps({ retentionPolicy, expiresAt, sensitivity, userId, episodeId, traceId }),
+    }, options.summarize !== false);
+  }
+
+  /** Extract profile facts and link them with the chunk they came from. */
+  private extractProfile(content: string, chunk: Chunk, userId?: string): UserProfileMemory | null {
+    const { metadata } = chunk;
+    const episodeId = typeof metadata.episodeId === 'string' ? metadata.episodeId : chunk.id;
+    const profile = this.profileExtractor.extractProfileMemory({
+      content,
+      userId: userId ?? metadata.userId,
+      episodeId,
+      traceId: metadata.traceId,
+      timestamp: metadata.timestamp,
+    });
+    if (profile) {
+      metadata.profileMemoryIds = [profile.id];
+      metadata.episodeId = episodeId;
+    }
+    return profile;
+  }
+
+  private async persist(bucket: Bucket, chunk: Chunk, profile: UserProfileMemory | null, tier?: StorageTier): Promise<void> {
+    await this.memoryManager.addAndStoreChunk(bucket, chunk, tier);
+    if (profile) await this.memoryManager.storeUserProfileMemory(profile);
+  }
+
+  /** Apply the profile privacy settings to attributes any extractor returned. */
+  private allowedAttributes(attributes: Record<string, unknown> = {}): Record<string, unknown> {
+    const { enabled, disabledFields, disabledFieldKeys } = this.memoryManager.getProfilePrivacy();
+    if (!enabled) return {};
+    const disabled = new Set<string>([...disabledFields, ...disabledFieldKeys]);
+    return Object.fromEntries(Object.entries(attributes).filter(([key]) => !disabled.has(key)));
+  }
+
+  /** All buckets, those nearer to a root first. */
+  private allBuckets(): Bucket[] {
+    const buckets = Array.from(this.memoryManager.getBuckets().values());
+    for (const bucket of buckets) buckets.push(...bucket.getSubBuckets().values());
+    return buckets;
+  }
+
+  /** The bucket callers mean by a name and domain. Inferred names are never meant. */
+  private findNamedBucket(name: string, domain: string): Bucket | undefined {
+    return this.allBuckets()
+      .find(bucket => bucket.getName() === name && bucket.getDomain() === domain && !bucket.hasDerivedName());
+  }
+
+  /**
+   * Find or create the bucket of a memory trace: below the bucket already known
+   * by that category and domain, or else in domain -> category -> trace.
+   */
+  private resolveTraceBucket(
+    { domain, category, memoryTrace }: ExtractedMemory,
+    derived: { category: boolean; trace: boolean }
+  ): Bucket {
+    const subBucket = (parent: Bucket, name: string, kind: string, nameIsDerived: boolean): Bucket =>
+      Array.from(parent.getSubBuckets().values())
+        .find(bucket => bucket.getName() === name && bucket.getDomain() === domain)
+      ?? parent.addSubBucket({ name, domain, description: `Memory ${kind}: ${name}`, ...(nameIsDerived ? { nameIsDerived } : {}) });
+
+    let categoryBucket = derived.category ? undefined : this.findNamedBucket(category, domain);
+    if (!categoryBucket) {
+      const domainBucket = Array.from(this.memoryManager.getBuckets().values())
+        .find(bucket => bucket.getName() === domain && bucket.getDomain() === domain)
+        ?? this.memoryManager.createBucket({ name: domain, domain, description: `Memory domain: ${domain}` });
+      categoryBucket = subBucket(domainBucket, category, 'category', derived.category);
+    }
+    return subBucket(categoryBucket, memoryTrace, 'trace', derived.trace);
+  }
+
+  /** Let the categorizer pick up the current buckets and their content. */
+  public async updateCategorizer(): Promise<void> {
+    if (!this.promptCategorizer) {
+      throw new Error('Prompt categorizer is not initialized. Call initialize() with initializeCategorizer: true first.');
+    }
+    await this.promptCategorizer.updateCategories();
+  }
+
+  // --- Retrieval -----------------------------------------------------------
+
+  /**
+   * Retrieve the memories most similar to a query, best first. By default all
+   * memory is searched. Erased and expired memories are never returned.
    */
   public async retrieveContent(
     query: string,
-    options: {
-      bucketName?: string;
-      bucketDomain?: string;
-      maxResults?: number;
-      minScore?: number;
-      retrievalMode?: 'flat' | 'hierarchical';
-      hierarchicalOptions?: import('./core/HierarchicalRetriever.js').HierarchicalRetrieverOptions;
-      includeProfiles?: boolean;
-      userId?: string;
-      maxProfileSnippets?: number;
-    } = {}
-  ): Promise<Array<{ chunk: Chunk, score: number, profileSnippets?: UserProfileSnippet[] }>> {
-    const bucketName = options.bucketName;
-    const bucketDomain = options.bucketDomain;
-    const maxResults = options.maxResults || 10;
-    const minScore = options.minScore || 0.7;
-    const retrievalMode = options.retrievalMode || 'flat';
+    options: RetrieveOptions = {}
+  ): Promise<Array<{ chunk: Chunk; score: number; profileSnippets?: UserProfileSnippet[] }>> {
+    const { bucketName, bucketDomain } = options;
+    const k = options.maxResults ?? DEFAULT_MAX_RESULTS;
+    const minScore = options.minScore ?? DEFAULT_MIN_SCORE;
+
+    let results: SearchResult[];
+    if (bucketName !== undefined || bucketDomain !== undefined) {
+      const buckets = this.outermostBuckets(bucket =>
+        (bucketName === undefined || bucket.getName() === bucketName) &&
+        (bucketDomain === undefined || bucket.getDomain() === bucketDomain));
+      results = buckets.length === 0 ? [] : await this.memoryManager.searchBuckets(buckets, query, { k, minScore });
+    } else {
+      const response = await this.memoryManager.searchMemory(query, {
+        ...options.hierarchicalOptions,
+        mode: options.retrievalMode ?? 'flat',
+        k,
+        minScore,
+      });
+      results = response.results.map(({ chunk, score }) => ({ chunk, score }));
+    }
+
     const profileSnippets = options.includeProfiles
       ? this.memoryManager.getRelevantProfileSnippets(query, {
-          userId: options.userId,
-          maxSnippets: options.maxProfileSnippets,
-        })
-      : undefined;
-
-    // Find relevant buckets
-    let searchResults: Array<{ chunk: Chunk, score: number }> = [];
-
-    if (bucketName && bucketDomain) {
-      // Search in the specific bucket
-      const buckets = this.memoryManager.getBuckets();
-      const bucket = Array.from(buckets.values())
-        .find(b => b.getName() === bucketName && b.getDomain() === bucketDomain);
-
-      if (bucket) {
-        const queryVector = await this.getEmbedding(query);
-        searchResults = bucket.search(queryVector, maxResults, true);
-      }
-    } else if (retrievalMode === 'hierarchical') {
-      const routedResults = await this.memoryManager.searchMemory(query, {
-        ...options.hierarchicalOptions,
-        mode: 'hierarchical',
-        k: maxResults
-      });
-      searchResults = routedResults.results.map(({ chunk, score }) => ({ chunk, score }));
-    } else {
-      // Find the most relevant buckets
-      const relevantBuckets = await this.memoryManager.findRelevantBuckets(query, 3);
-
-      // Search in each relevant bucket
-      for (const { bucket } of relevantBuckets) {
-        const queryVector = await this.getEmbedding(query);
-        const results = bucket.search(queryVector, maxResults, true);
-        searchResults.push(...results);
-      }
-
-      // Sort and limit the results
-      searchResults.sort((a, b) => b.score - a.score);
-      searchResults = searchResults.slice(0, maxResults);
-    }
-
-    // Filter by minimum score and production safety controls (retention/deletion).
-    searchResults = searchResults.filter(result => result.score >= minScore && isRetrievable(result.chunk));
-
-    if (profileSnippets && profileSnippets.length > 0) {
-      return searchResults.map(result => ({ ...result, profileSnippets }));
-    }
-
-    return searchResults;
+        userId: options.userId,
+        maxSnippets: options.maxProfileSnippets,
+      })
+      : [];
+    return profileSnippets.length > 0 ? results.map(result => ({ ...result, profileSnippets })) : results;
   }
 
+  /** Matching buckets that are not nested in another matching one, so none is searched twice. */
+  private outermostBuckets(matches: (bucket: Bucket) => boolean): Bucket[] {
+    const visit = (buckets: Map<string, Bucket>): Bucket[] => Array.from(buckets.values())
+      .flatMap(bucket => (matches(bucket) ? [bucket] : visit(bucket.getSubBuckets())));
+    return visit(this.memoryManager.getBuckets());
+  }
+
+  /** Assemble retrieval results and profile snippets for agent prompts. */
+  public async assembleAgentContext(
+    query: string,
+    options: Omit<RetrieveOptions, 'includeProfiles'> = {}
+  ): Promise<{ contentResults: SearchResult[]; profileSnippets: UserProfileSnippet[] }> {
+    const contentResults = await this.retrieveContent(query, { ...options, includeProfiles: false });
+    const profileSnippets = this.memoryManager.getRelevantProfileSnippets(query, {
+      userId: options.userId,
+      maxSnippets: options.maxProfileSnippets,
+    });
+    return { contentResults, profileSnippets };
+  }
 
   /**
    * Record explicit feedback for a stored memory.
@@ -375,8 +586,6 @@ export class InfiniteContext {
    * rebuttals mark the memory as stale while keeping it available for audit or
    * future revival instead of deleting it immediately.
    *
-   * @param chunkId - The memory chunk ID to update
-   * @param feedback - The feedback signal to apply
    * @returns The updated chunk
    */
   public recordMemoryFeedback(chunkId: string, feedback: MemoryFeedback): Chunk {
@@ -384,536 +593,286 @@ export class InfiniteContext {
     if (!chunk) {
       throw new Error(`Chunk not found for ID: ${chunkId}`);
     }
-
     return chunk;
-  }
-
-  /**
-   * Assemble retrieval results and profile snippets for agent prompts.
-   */
-  public async assembleAgentContext(
-    query: string,
-    options: {
-      bucketName?: string;
-      bucketDomain?: string;
-      maxResults?: number;
-      minScore?: number;
-      userId?: string;
-      maxProfileSnippets?: number;
-    } = {}
-  ): Promise<{
-    contentResults: Array<{ chunk: Chunk, score: number }>;
-    profileSnippets: UserProfileSnippet[];
-  }> {
-    const contentResults = await this.retrieveContent(query, {
-      bucketName: options.bucketName,
-      bucketDomain: options.bucketDomain,
-      maxResults: options.maxResults,
-      minScore: options.minScore,
-    });
-
-    const profileSnippets = this.memoryManager.getRelevantProfileSnippets(query, {
-      userId: options.userId,
-      maxSnippets: options.maxProfileSnippets,
-    });
-
-    return {
-      contentResults,
-      profileSnippets,
-    };
-  }
-
-  /**
-   * Store or update a user profile memory with retention and sensitivity controls.
-   */
-  public upsertProfileMemory(memory: Omit<ProfileMemory, 'id' | 'createdAt' | 'updatedAt' | 'retentionPolicy' | 'sensitivity' | 'deletionStatus'> & Partial<Pick<ProfileMemory, 'id' | 'createdAt' | 'retentionPolicy' | 'sensitivity' | 'deletionStatus'>>): ProfileMemory {
-    return this.memoryManager.upsertProfileMemory(memory);
-  }
-
-  /**
-   * List chunk, manual-profile, and extracted-profile memories by user, domain,
-   * bucket, tag, or sensitivity. Extracted user profiles are governed by the
-   * same surface and surface under `userProfiles`.
-   */
-  public listMemories(query: MemoryQuery = {}): { chunks: Chunk[]; profileMemories: ProfileMemory[]; userProfiles: UserProfileMemory[] } {
-    return this.memoryManager.listMemories(query);
-  }
-
-  /**
-   * Redact memories by user, domain, bucket, tag, or sensitivity.
-   */
-  public redactMemories(query: MemoryQuery, reason?: string): { matched: number; changed: number } {
-    return this.memoryManager.redactMemories(query, reason);
-  }
-
-  /**
-   * Export memories with redaction/deletion markers respected.
-   */
-  public exportMemories(query: MemoryQuery = {}): { chunks: Chunk[]; profileMemories: ProfileMemory[]; userProfiles: UserProfileMemory[] } {
-    return this.memoryManager.exportMemories(query);
-  }
-
-  /**
-   * Mark memories deleted by user, domain, bucket, tag, or sensitivity.
-   */
-  public deleteMemories(query: MemoryQuery, reason?: string): { matched: number; changed: number } {
-    return this.memoryManager.deleteMemories(query, reason);
   }
 
   /**
    * Summarize a piece of text
    *
-   * @param text - The text to summarize
-   * @param options - Summarization options
-   * @returns The generated summaries
+   * @param options.levels - How many levels of detail to generate, 1 to 3 (default 1)
+   * @returns One summary per level, shortest first
    */
-  public async summarize(
-    text: string,
-    options: {
-      levels?: number;
-    } = {}
-  ): Promise<string[]> {
-    const levels = options.levels || 1;
-
-    const summaries = await this.summarizationEngine.summarize(text, levels);
-
+  public async summarize(text: string, options: { levels?: number } = {}): Promise<string[]> {
+    const summaries = await this.summarizationEngine.summarize(text, options.levels ?? 1);
     return summaries.map(summary => summary.content);
   }
 
+  // --- Profiles ------------------------------------------------------------
 
-  /**
-   * Inspect stored profile memories.
-   */
+  /** Store or update a user profile memory with retention and sensitivity controls. */
+  public upsertProfileMemory(memory: ProfileMemoryInput): ProfileMemory {
+    return this.memoryManager.upsertProfileMemory(memory);
+  }
+
+  /** Inspect extracted user profiles. */
   public getUserProfileMemories(userId?: string): UserProfileMemory[] {
     return this.memoryManager.getUserProfileMemories(userId);
   }
 
-  /**
-   * Delete one profile memory or all profile memories for a user.
-   */
-  public async deleteUserProfileMemory(options: { profileId?: string; userId?: string } = {}): Promise<number> {
+  /** Remove one extracted profile, or all extracted profiles of a user. */
+  public async deleteUserProfileMemory(options: { profileId?: string; userId?: string }): Promise<number> {
     return this.memoryManager.deleteUserProfileMemory(options);
   }
 
-  /**
-   * Update profile memory privacy settings, including disabling storage.
-   */
+  /** Update profile privacy settings, including disabling storage. They are saved with the store. */
   public setProfilePrivacy(settings: Partial<UserProfilePrivacySettings>): UserProfilePrivacySettings {
-    const extractorSettings = this.profileExtractor.setProfilePrivacy(settings);
-    return this.memoryManager.setProfilePrivacy(extractorSettings);
+    this.memoryManager.setProfilePrivacy(settings);
+    return this.syncProfilePrivacy();
   }
 
-  /**
-   * Read current profile memory privacy settings.
-   */
+  /** Read current profile memory privacy settings. */
   public getProfilePrivacy(): UserProfilePrivacySettings {
     return this.memoryManager.getProfilePrivacy();
   }
 
+  private syncProfilePrivacy(): UserProfilePrivacySettings {
+    const privacy = this.profileExtractor.setProfilePrivacy(this.memoryManager.getProfilePrivacy());
+    // An extractor supplied by the caller keeps its own settings; its results are filtered.
+    if (!this.options.memoryExtractor) (this.memoryExtractor as DeterministicMemoryExtractor).setProfilePrivacy(privacy);
+    return privacy;
+  }
+
+  // --- Governance ----------------------------------------------------------
+
   /**
-   * Get memory usage statistics
-   *
-   * @returns Memory usage statistics
+   * List chunks, profile facts and extracted user profiles by user, domain,
+   * bucket, tag, or sensitivity.
    */
-  public async getMemoryStats(): Promise<any> {
+  public listMemories(query: MemoryQuery = {}): MemorySet {
+    return this.memoryManager.listMemories(query);
+  }
+
+  /**
+   * Erase the content of matching memories, keeping markers. `{}` matches
+   * everything; a filter that is present but empty is rejected. Memories on
+   * legal hold are kept unless `overrideLegalHold` is set.
+   *
+   * Await {@link flush} to know that the content is gone from storage.
+   */
+  public redactMemories(query: MemoryQuery, reason?: string, options?: MemoryMutationOptions): MemoryMutationResult {
+    return this.afterErasure(this.memoryManager.redactMemories(query, reason, options));
+  }
+
+  /** Like {@link redactMemories}, and mark the memories deleted. */
+  public deleteMemories(query: MemoryQuery, reason?: string, options?: MemoryMutationOptions): MemoryMutationResult {
+    return this.afterErasure(this.memoryManager.deleteMemories(query, reason, options));
+  }
+
+  /** Delete the content of all expired memories. */
+  public purgeExpired(reason?: string): MemoryMutationResult {
+    return this.afterErasure(this.memoryManager.purgeExpired(reason));
+  }
+
+  /** The categorizer keeps keywords and example prompts: drop those of erased memories. */
+  private afterErasure(result: MemoryMutationResult): MemoryMutationResult {
+    if (result.changed > 0) {
+      this.promptCategorizer?.updateCategories().catch(error => {
+        console.warn('Failed to update the prompt categorizer:', error);
+      });
+    }
+    return result;
+  }
+
+  /** Export memories, never including erased content. Leaves a governance receipt. */
+  public exportMemories(query: MemoryQuery = {}): MemorySet {
+    return this.memoryManager.exportMemories(query);
+  }
+
+  /** The chain of signed receipts for erasures and exports. */
+  public getGovernanceReceipts(): GovernanceReceipt[] {
+    return this.memoryManager.getGovernanceReceipts();
+  }
+
+  /**
+   * Check signatures and links of the receipt chain.
+   *
+   * @returns `brokenIndex` is the first broken receipt, or -1
+   */
+  public verifyGovernanceReceipts(): { valid: boolean; brokenIndex: number; count: number } {
+    const brokenIndex = this.memoryManager.verifyGovernanceReceiptChain();
+    return { valid: brokenIndex === -1, brokenIndex, count: this.memoryManager.getGovernanceReceipts().length };
+  }
+
+  /** Public keys for verifying receipts elsewhere, including retired ones. */
+  public getSigningJwks(): Array<JsonWebKey & { kid: string }> {
+    return this.memoryManager.getSigningJwks();
+  }
+
+  // --- Monitoring ----------------------------------------------------------
+
+  /** Get memory usage statistics. */
+  public async getMemoryStats(): Promise<MemoryStats> {
     return this.memoryManager.getMemoryStats();
   }
 
-  /**
-   * Get current memory alerts
-   *
-   * @param includeAcknowledged - Whether to include acknowledged alerts
-   * @returns Array of memory alerts
-   */
-  public getMemoryAlerts(includeAcknowledged: boolean = false): any[] {
+  /** Check the monitoring thresholds now and return the unacknowledged alerts. */
+  public async checkMemory(): Promise<MemoryAlert[]> {
+    return this.memoryManager.checkMemory();
+  }
+
+  /** Get current memory alerts. */
+  public getMemoryAlerts(includeAcknowledged: boolean = false): MemoryAlert[] {
     return this.memoryManager.getMemoryAlerts(includeAcknowledged);
   }
 
-  /**
-   * Acknowledge a memory alert
-   *
-   * @param alertId - The ID of the alert to acknowledge
-   * @returns True if the alert was found and acknowledged, false otherwise
-   */
+  /** Acknowledge a memory alert. Returns false if it does not exist. */
   public acknowledgeMemoryAlert(alertId: string): boolean {
     return this.memoryManager.acknowledgeMemoryAlert(alertId);
   }
 
-  /**
-   * Add a memory alert handler
-   *
-   * @param handler - The handler function to add
-   */
-  public addMemoryAlertHandler(handler: (alert: any) => void): void {
+  /** Add a memory alert handler. Without any, alerts are logged as warnings. */
+  public addMemoryAlertHandler(handler: (alert: MemoryAlert) => void): void {
+    this.alertHandlers.push(handler);
     this.memoryManager.addAlertHandler(handler);
   }
 
-  /**
-   * Create a backup of the system
-   *
-   * @param options - Backup options
-   * @returns The backup metadata
-   */
-  public async createBackup(options: {
-    backupPath?: string;
-    includeVectorStores?: boolean;
-    includeBuckets?: string[];
-    excludeBuckets?: string[];
-    maxBackups?: number;
-  } = {}): Promise<any> {
-    const { createBackup } = await import('./utils/BackupManager.js');
+  // --- Backups -------------------------------------------------------------
 
-    return createBackup({
-      basePath: this.memoryManager['basePath'],
+  /**
+   * Back up this store. Backups contain memory content: one made before an
+   * erasure still holds the erased memories.
+   */
+  public async createBackup(
+    options: Omit<backups.BackupOptions, 'basePath' | 'localStoragePath'> = {}
+  ): Promise<backups.BackupMetadata> {
+    // An erasure that cannot be completed yet does not prevent a backup, as long
+    // as the manifest records it.
+    await this.memoryManager.flush().catch(() => this.memoryManager.save());
+    return backups.createBackup({
       ...options,
+      basePath: this.basePath,
+      backupPath: options.backupPath ?? this.defaultBackupPath(),
     });
   }
 
   /**
-   * Recover from a backup
+   * Recover from a backup, by default the newest one of this store. Recovering
+   * into this store closes and reopens it, and requires `overwriteExisting` when
+   * it holds data. Works before `initialize()` too, e.g. on a damaged store.
    *
-   * @param options - Recovery options
-   * @returns Whether the recovery was successful
+   * @returns Always true: a recovery that did not succeed rejects
    */
-  public async recoverFromBackup(options: {
-    backupId?: string;
-    backupPath?: string;
-    targetPath?: string;
-    includeBuckets?: string[];
-    excludeBuckets?: string[];
-    overwriteExisting?: boolean;
-  } = {}): Promise<boolean> {
-    const { recoverFromBackup } = await import('./utils/BackupManager.js');
+  public async recoverFromBackup(options: backups.RecoveryOptions = {}): Promise<boolean> {
+    const targetPath = path.resolve(options.targetPath ?? this.basePath);
+    const recovery = { ...options, targetPath, backupPath: options.backupPath ?? this.defaultBackupPath() };
+    if (targetPath !== path.resolve(this.basePath) || !this.initializedWith) {
+      return backups.recoverFromBackup(recovery);
+    }
 
-    return recoverFromBackup({
-      targetPath: this.memoryManager['basePath'],
-      ...options,
+    const local = this.memoryManager.getStorageProvider('local');
+    if (local instanceof LocalStorageProvider) recovery.localStoragePath ??= local.getBasePath();
+    await this.memoryManager.shutdown().catch(error => {
+      // Unfinished erasures are carried over; anything else is being replaced.
+      console.warn('Recovering although not all changes were saved:', error instanceof Error ? error.message : error);
     });
+    try {
+      await backups.recoverFromBackup(recovery);
+    } catch (error) {
+      await this.reopen().catch(() => { /* The failed recovery is the error to report. */ });
+      throw error;
+    }
+    await this.reopen();
+    return true;
   }
 
-  /**
-   * List available backups
-   *
-   * @param backupPath - The path to the backups directory
-   * @returns The list of backup metadata
-   */
-  public async listBackups(backupPath?: string): Promise<any[]> {
-    const { listBackups } = await import('./utils/BackupManager.js');
-
-    return listBackups(backupPath);
+  /** Open the store anew. If that fails, `initialize()` can be tried again. */
+  private async reopen(): Promise<void> {
+    const options = this.initializedWith;
+    this.initializedWith = undefined;
+    this.promptCategorizer = undefined;
+    this.memoryManager = this.createMemoryManager();
+    await this.open(options ?? {});
+    this.initializedWith = options;
   }
 
-  /**
-   * Export chunks to a file
-   *
-   * @param chunks - The chunks to export
-   * @param options - Export options
-   * @returns The export result
-   */
-  public async exportChunks(chunks: Chunk[], options: {
-    format?: 'json' | 'jsonl' | 'csv';
-    outputPath: string;
-    compress?: boolean;
-    includeEmbeddings?: boolean;
-    includeSummaries?: boolean;
-    includeDeleted?: boolean;
-  }): Promise<any> {
-    const { exportChunks, ExportFormat } = await import('./utils/DataPortability.js');
-
-    // Create a new options object without the format property
-    const { format: formatStr, ...restOptions } = options;
-
-    // Convert the format string to the enum value
-    let formatEnum: typeof ExportFormat[keyof typeof ExportFormat] | undefined;
-    if (formatStr === 'json') formatEnum = ExportFormat.JSON;
-    else if (formatStr === 'jsonl') formatEnum = ExportFormat.JSONL;
-    else if (formatStr === 'csv') formatEnum = ExportFormat.CSV;
-
-    return exportChunks(chunks, {
-      ...restOptions,
-      format: formatEnum,
-    });
+  /** List available backups, newest first. */
+  public async listBackups(backupPath?: string): Promise<backups.BackupMetadata[]> {
+    return backups.listBackups(backupPath ?? this.defaultBackupPath());
   }
 
-  /**
-   * Import chunks from a file
-   *
-   * @param options - Import options
-   * @returns The import result
-   */
-  public async importChunks(options: {
-    inputPath: string;
-    bucketName?: string;
-    bucketDomain?: string;
-    decompress?: boolean;
-    generateEmbeddings?: boolean;
-    generateSummaries?: boolean;
-    preferredTier?: StorageTier;
-    summaryLevels?: number;
-  }): Promise<any> {
-    const { importChunks } = await import('./utils/DataPortability.js');
-    return importChunks({
+  /** Delete a backup. Returns false if it does not exist. */
+  public async deleteBackup(backupId: string, backupPath?: string): Promise<boolean> {
+    return backups.deleteBackup(backupId, backupPath ?? this.defaultBackupPath());
+  }
+
+  private defaultBackupPath(): string {
+    return path.join(this.basePath, 'backups');
+  }
+
+  // --- Import and export ---------------------------------------------------
+
+  /** Export chunks to a file. */
+  public async exportChunks(
+    chunks: Chunk[],
+    options: Omit<portability.ExportOptions, 'format'> & { format?: `${portability.ExportFormat}` }
+  ): Promise<portability.ExportResult> {
+    return portability.exportChunks(chunks, { ...options, format: options.format as portability.ExportFormat | undefined });
+  }
+
+  /** Import chunks from a file into this store. */
+  public async importChunks(
+    options: Omit<portability.ImportOptions, 'format' | 'memoryManager' | 'embeddingFunction' | 'summarizationEngine'>
+      & { format?: `${portability.ExportFormat}` }
+  ): Promise<portability.ImportResult> {
+    return portability.importChunks({
       ...options,
+      format: options.format as portability.ExportFormat | undefined,
       memoryManager: this.memoryManager,
       embeddingFunction: options.generateEmbeddings ? this.embeddingFunction : undefined,
       summarizationEngine: options.generateSummaries ? this.summarizationEngine : undefined,
     });
   }
 
-  /**
-   * Verify the integrity of a chunk
-   *
-   * @param chunk - The chunk to verify
-   * @param storedHash - The stored hash to compare against
-   * @returns The verification result
-   */
-  public async verifyChunkIntegrity(chunk: Chunk, storedHash: string): Promise<any> {
-    const { verifyChunk } = await import('./utils/IntegrityVerifier.js');
+  // --- Integrity and indexes -----------------------------------------------
 
-    return verifyChunk(chunk, storedHash);
+  /** Verify a chunk, against a stored hash or the one in its metadata. */
+  public async verifyChunkIntegrity(chunk: Chunk, storedHash?: string): Promise<VerificationResult> {
+    return integrityVerifier.verifyChunk(chunk, storedHash);
   }
 
-  /**
-   * Repair a chunk if possible
-   *
-   * @param chunk - The chunk to repair
-   * @param verificationResult - The verification result
-   * @returns The repaired chunk, or null if repair is not possible
-   */
-  public async repairChunk(chunk: Chunk, verificationResult: any): Promise<Chunk | null> {
-    const { repairChunk } = await import('./utils/IntegrityVerifier.js');
-
-    return repairChunk(chunk, verificationResult);
+  /** Repair a chunk if possible; null if it is not. */
+  public async repairChunk(chunk: Chunk, verificationResult: VerificationResult): Promise<Chunk | null> {
+    return integrityVerifier.repairChunk(chunk, verificationResult);
   }
 
-  /**
-   * Optimize a vector index
-   *
-   * @param chunks - The chunks in the index
-   * @param currentParams - The current index parameters
-   * @param options - The optimization options
-   * @returns The optimized index parameters
-   */
-  public async optimizeIndex(chunks: Chunk[], currentParams: any, options: {
-    targetMemoryUsage?: number;
-    maxIndexSize?: number;
-    rebuildThreshold?: number;
-  } = {}): Promise<any> {
-    const { optimizeIndex } = await import('./utils/IndexManager.js');
-
-    return optimizeIndex(chunks, currentParams, options);
+  /** Choose parameters for a standalone vector index over the chunks. */
+  public async optimizeIndex(
+    chunks: Chunk[],
+    currentParams: indexes.IndexParams,
+    options: indexes.OptimizationOptions = {}
+  ): Promise<indexes.IndexParams> {
+    return indexes.optimizeIndex(chunks, currentParams, options);
   }
 
-  /**
-   * Rebuild a vector index
-   *
-   * @param chunks - The chunks to include in the index
-   * @param params - The index parameters
-   * @param outputPath - The path to save the index
-   * @returns Whether the rebuild was successful
-   */
-  public async rebuildIndex(chunks: Chunk[], params: any, outputPath: string): Promise<boolean> {
-    const { rebuildIndex } = await import('./utils/IndexManager.js');
-
-    return rebuildIndex(chunks, params, outputPath);
+  /** Write a standalone vector index over the chunks to a file. */
+  public async rebuildIndex(chunks: Chunk[], params: indexes.IndexParams, outputPath: string): Promise<boolean> {
+    return indexes.rebuildIndex(chunks, params, outputPath);
   }
 
-  /**
-   * Estimate the memory usage of an index
-   *
-   * @param params - The index parameters
-   * @param size - The number of vectors in the index
-   * @returns The estimated memory usage in bytes
-   */
-  public async estimateIndexMemoryUsage(params: any, size: number): Promise<number> {
-    const { estimateMemoryUsage } = await import('./utils/IndexManager.js');
-
-    return estimateMemoryUsage(params, size);
+  /** Estimate the memory usage of an index in bytes. */
+  public async estimateIndexMemoryUsage(params: indexes.IndexParams, size: number): Promise<number> {
+    return indexes.estimateMemoryUsage(params, size);
   }
 
-  /**
-   * Get the optimal index parameters for a given dataset size and dimension
-   *
-   * @param size - The number of vectors in the dataset
-   * @param dimension - The dimension of the vectors
-   * @param memoryBudget - The memory budget in bytes
-   * @returns The optimal index parameters
-   */
-  public async getOptimalIndexParams(size: number, dimension: number, memoryBudget?: number): Promise<any> {
-    const { getOptimalIndexParams } = await import('./utils/IndexManager.js');
-
-    return getOptimalIndexParams(size, dimension, memoryBudget);
+  /** Get the optimal index parameters for a dataset size and dimension. */
+  public async getOptimalIndexParams(size: number, dimension: number, memoryBudget?: number): Promise<indexes.IndexParams> {
+    return indexes.getOptimalIndexParams(size, dimension, memoryBudget);
   }
+}
 
-  /**
-   * Store a prompt and its output with automatic categorization
-   *
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @param options - Storage options
-   * @returns The ID of the created chunk
-   */
-  public async storePromptAndOutput(
-    prompt: string,
-    output: string,
-    options: {
-      metadata?: Partial<Omit<Metadata, 'id' | 'timestamp'>>;
-      summarize?: boolean;
-      preferredTier?: StorageTier;
-      extractProfile?: boolean;
-      userId?: string;
-      episodeId?: string;
-      traceId?: string;
-      overrideBucket?: { name: string, domain: string };
-    } = {}
-  ): Promise<string> {
-    // Ensure the categorizer is initialized
-    if (!this.promptCategorizer) {
-      throw new Error('Prompt categorizer is not initialized. Call initialize() with initializeCategorizer: true first.');
-    }
-
-    // Use the categorizer to find the best bucket
-    const categorization = await this.promptCategorizer.categorize(prompt, output);
-    const timestamp = new Date().toISOString();
-
-    // Extract structured memory before storage so the episode can be routed into
-    // domain/category/trace hierarchy nodes instead of a flat categorization bucket.
-    const extractedMemory = await this.memoryExtractor.extractMemory({
-      prompt,
-      output,
-      timestamp,
-      metadata: {
-        ...options.metadata,
-        domain: options.overrideBucket?.domain || options.metadata?.domain || categorization.bucketDomain,
-        bucketName: options.overrideBucket?.name || categorization.bucketName,
-        category: options.overrideBucket?.name || categorization.bucketName
-      }
-    });
-
-    if (!extractedMemory) {
-      throw new Error('Memory extractor did not return an extracted memory payload.');
-    }
-
-    const finalMemory: ExtractedMemory = {
-      ...extractedMemory,
-      domain: options.overrideBucket?.domain || extractedMemory.domain,
-      category: options.overrideBucket?.name || extractedMemory.category,
-      timestamp: extractedMemory.timestamp || timestamp
-    };
-    const traceBucket = this.resolveMemoryTraceBucket(finalMemory);
-    const summarize = options.summarize !== false;
-    const preferredTier = options.preferredTier || StorageTier.LOCAL;
-
-    // Create and store the episode-level chunk under the resolved trace node.
-    const chunk = await this.memoryManager.createChunk(finalMemory.episodeText, {
-      domain: finalMemory.domain,
-      source: 'prompt-output-memory-extraction',
-      tags: [finalMemory.category, finalMemory.memoryTrace],
-      ...options.metadata,
-      prompt,
-      output,
-      extractedMemory: finalMemory,
-      memoryHierarchy: {
-        domain: finalMemory.domain,
-        category: finalMemory.category,
-        trace: finalMemory.memoryTrace
-      },
-      categorization: {
-        confidence: categorization.confidence,
-        strategy: categorization.strategy,
-        automatic: !options.overrideBucket
-      }
-    }, summarize);
-
-    traceBucket.addChunk(chunk);
-    await this.memoryManager.storeChunk(chunk, preferredTier);
-
-    // If there was a manual override, record it as feedback
-    if (options.overrideBucket) {
-      this.promptCategorizer.recordFeedback(
-        prompt,
-        output,
-        `${categorization.bucketName}/${categorization.bucketDomain}`,
-        `${options.overrideBucket.name}/${options.overrideBucket.domain}`
-      );
-    }
-
-    return chunk.id;
-  }
-
-  /**
-   * Resolve or create the hierarchy for an extracted memory.
-   *
-   * The hierarchy is: domain root bucket -> category sub-bucket -> memory trace
-   * sub-bucket. Episode chunks are stored on the trace bucket.
-   */
-  private resolveMemoryTraceBucket(memory: ExtractedMemory): Bucket {
-    const domainBucket = this.findOrCreateRootBucket(
-      memory.domain,
-      memory.domain,
-      `Memory domain: ${memory.domain}`
-    );
-    const categoryBucket = this.findOrCreateSubBucket(
-      domainBucket,
-      memory.category,
-      memory.domain,
-      `Memory category: ${memory.category}`
-    );
-
-    return this.findOrCreateSubBucket(
-      categoryBucket,
-      memory.memoryTrace,
-      memory.domain,
-      `Memory trace: ${memory.memoryTrace}`
-    );
-  }
-
-  private findOrCreateRootBucket(name: string, domain: string, description: string): Bucket {
-    const existingBucket = Array.from(this.memoryManager.getBuckets().values())
-      .find(bucket => bucket.getName() === name && bucket.getDomain() === domain);
-
-    return existingBucket || this.memoryManager.createBucket({
-      name,
-      domain,
-      description
-    });
-  }
-
-  private findOrCreateSubBucket(parent: Bucket, name: string, domain: string, description: string): Bucket {
-    const existingBucket = Array.from(parent.getSubBuckets().values())
-      .find(bucket => bucket.getName() === name && bucket.getDomain() === domain);
-
-    return existingBucket || parent.addSubBucket({
-      name,
-      domain,
-      description
-    });
-  }
-
-  /**
-   * Update the categorizer with the latest buckets
-   *
-   * @returns Promise that resolves when the update is complete
-   */
-  public async updateCategorizer(): Promise<void> {
-    if (!this.promptCategorizer) {
-      throw new Error('Prompt categorizer is not initialized. Call initialize() with initializeCategorizer: true first.');
-    }
-
-    await this.promptCategorizer.updateCategories();
-  }
-
-  /**
-   * Get the embedding for a piece of text
-   *
-   * @param text - The text to embed
-   * @returns The embedding vector
-   */
-  private async getEmbedding(text: string): Promise<Vector> {
-    if (!this.memoryManager['embeddingFunction']) {
-      throw new Error('No embedding function available');
-    }
-
-    return this.memoryManager['embeddingFunction'](text);
-  }
+function createOpenAIEmbedding(openai: OpenAI, model: string = 'text-embedding-3-small'): EmbeddingFunction {
+  return async text => {
+    const response = await openai.embeddings.create({ model, input: text });
+    return response.data[0].embedding;
+  };
 }

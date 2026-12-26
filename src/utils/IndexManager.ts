@@ -1,613 +1,582 @@
 /**
- * Index management utilities for InfiniteContext
+ * Persisted vector index artifacts.
  *
- * Two backends are implemented: a persisted exact `flat` index, and an
- * approximate `hnsw` index backed by `hnswlib-node` for sub-linear nearest
- * neighbour search at scale. HNSW degrades gracefully to flat when the native
- * module cannot be loaded, so callers never get a hard failure on platforms
- * where the addon is unavailable. `ivf` remains reserved.
+ * Two backends are implemented: an exact `flat` index, and an approximate
+ * `hnsw` index backed by the optional native module `hnswlib-node`. Where that
+ * module cannot be loaded, building an HNSW index produces a flat artifact at
+ * the same path, and searching one scans its vectors exactly, so results only
+ * get slower, never unavailable. `ivf` is reserved and rejected.
+ *
+ * Artifacts contain memory content. They are written with owner-only
+ * permissions, and never include redacted or deleted chunks. An artifact is a
+ * snapshot: after an erasure it has to be rebuilt or removed.
  */
 
-import fs from 'fs';
+import { randomUUID } from 'crypto';
+import { promises as fs } from 'fs';
 import path from 'path';
 import { Chunk } from '../core/types.js';
 import { errorHandler, VectorStoreError, ErrorCodes } from './ErrorHandler.js';
+import { PRIVATE_FILE_MODE, ensurePrivateDir, removeFile, resolveInside, writeFileAtomic } from './FileUtils.js';
+import { loadHnsw } from './HnswLoader.js';
+import { isTombstone } from './MemorySafety.js';
 
 /** Default dataset size at/above which an approximate index is preferred. */
 export const DEFAULT_HNSW_THRESHOLD = 10_000;
 
+const DEFAULT_M = 16;
+const DEFAULT_EF_CONSTRUCTION = 200;
 /**
- * Index type
+ * Smallest search breadth used unless the caller asks for less. hnswlib's own
+ * default of 10 misses about half of the true top 10 on unstructured data.
  */
+const MIN_EF_SEARCH = 200;
+/** Vectors inserted into an HNSW graph before other work gets a turn. */
+const BUILD_BATCH = 500;
+
+type Metric = 'cosine' | 'euclidean' | 'dot';
+
 export enum IndexType {
+  /** Exact search. */
   FLAT = 'flat',
-  /** Approximate nearest-neighbour backend (hnswlib-node). */
+  /** Approximate nearest-neighbour search (hnswlib-node). */
   HNSW = 'hnsw',
-  /** Reserved for a future approximate backend; not supported in this release. */
+  /** Reserved for a future approximate backend; not supported. */
   IVF = 'ivf',
 }
 
-/**
- * Index parameters
- */
 export interface IndexParams {
   type: IndexType;
   dimension: number;
-  metric?: 'cosine' | 'euclidean' | 'dot';
-  /** Reserved for a future HNSW backend; ignored unless HNSW is implemented. */
+  /** Defaults to cosine. */
+  metric?: Metric;
+  /** HNSW build-time search breadth. Defaults to 200; ignored by flat indexes. */
   efConstruction?: number;
-  /** Reserved for a future HNSW backend; ignored unless HNSW is implemented. */
+  /** HNSW links per vector. Defaults to 16; ignored by flat indexes. */
   M?: number;
-  /** Reserved for a future IVF backend; ignored unless IVF is implemented. */
+  /** Reserved for a future IVF backend; ignored. */
   nlist?: number;
-  /** Reserved for a future IVF backend; ignored unless IVF is implemented. */
+  /** Reserved for a future IVF backend; ignored. */
   nprobe?: number;
 }
 
-/**
- * Index statistics
- */
 export interface IndexStats {
   type: IndexType;
   dimension: number;
   metric: string;
+  /** Number of vectors, including those of deleted chunks. */
   size: number;
   memoryUsage: number;
-  parameters: Record<string, any>;
+  /** Index parameters; `deletedCount` is compared with the rebuild threshold. */
+  parameters: Record<string, unknown>;
 }
 
-/**
- * Index optimization options
- */
 export interface OptimizationOptions {
+  /** Memory in bytes the index should not exceed. */
   targetMemoryUsage?: number;
+  /** Number of vectors above which the index should be re-evaluated. */
   maxIndexSize?: number;
+  /** Fraction (0-1) of deleted vectors above which to rebuild. */
   rebuildThreshold?: number;
-}
-
-interface FlatIndexEntry {
-  id: string;
-  position: number;
-  embedding: number[];
 }
 
 export interface FlatIndexArtifact {
   schemaVersion: 1;
   backend: IndexType.FLAT;
-  params: Required<Pick<IndexParams, 'type' | 'dimension' | 'metric'>>;
+  params: { type: IndexType.FLAT; dimension: number; metric: Metric };
   size: number;
-  entries: FlatIndexEntry[];
+  /** Position of each chunk in `chunks`. */
+  entries: Array<{ id: string; position: number }>;
   chunks: Chunk[];
   createdAt: string;
 }
 
 /**
- * Sidecar metadata for an HNSW index. The graph itself is persisted by
- * hnswlib-node to a `<outputPath>.hnsw` binary; this JSON maps integer labels
- * back to chunks and records the parameters needed to reload the graph.
+ * Sidecar of an HNSW index. The graph itself is a binary file next to it; this
+ * JSON maps the graph's integer labels back to chunks.
  */
 export interface HnswIndexArtifact {
   schemaVersion: 1;
   backend: IndexType.HNSW;
-  params: Required<Pick<IndexParams, 'type' | 'dimension' | 'metric'>> & { M: number; efConstruction: number };
+  params: { type: IndexType.HNSW; dimension: number; metric: Metric; M: number; efConstruction: number };
   size: number;
-  /** Relative filename of the hnswlib binary, resolved against the sidecar dir. */
+  /** File name of the hnswlib binary, in the directory of the sidecar. */
   binary: string;
   /** Chunks in label order (label i == chunks[i]). */
   chunks: Chunk[];
   createdAt: string;
 }
 
-/** A single nearest-neighbour search hit. */
+type IndexArtifact = FlatIndexArtifact | HnswIndexArtifact;
+
+/** A single nearest-neighbour search hit. Higher scores are better. */
 export interface IndexSearchHit {
   chunk: Chunk;
   score: number;
 }
 
-type HnswModule = typeof import('hnswlib-node');
+/** Whether a chunk carries a vector and content that may be indexed. */
+function isIndexable(chunk: Chunk): boolean {
+  return chunk.embedding.length > 0 && !isTombstone(chunk);
+}
+
+function dotProduct(a: number[], b: number[]): number {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}
+
+/** Similarity on the same scale as the scores derived from hnswlib distances. */
+function similarity(metric: Metric, a: number[], b: number[]): number {
+  if (metric === 'dot') return dotProduct(a, b);
+  if (metric === 'cosine') {
+    const norms = Math.sqrt(dotProduct(a, a) * dotProduct(b, b));
+    return norms > 0 ? dotProduct(a, b) / norms : 0;
+  }
+  let squared = 0;
+  for (let i = 0; i < a.length; i++) squared += (a[i] - b[i]) ** 2;
+  return 1 / (1 + squared);
+}
+
+/** hnswlib returns 1 - similarity for cosine and dot, and the squared L2 distance. */
+function scoreFromDistance(metric: Metric, distance: number): number {
+  return metric === 'euclidean' ? 1 / (1 + distance) : 1 - distance;
+}
+
+const HNSW_SPACES = { cosine: 'cosine', dot: 'ip', euclidean: 'l2' } as const;
 
 /**
- * Index manager for vector index optimization.
- *
- * Only flat/exact indexing is currently implemented. Approximate index types
- * are deliberately rejected by rebuild, merge, split, and memory-estimation
- * paths until a real backend is added.
+ * Builds, searches, merges and splits index artifacts. Building operations
+ * return false on failure and report the reason to the error handler.
  */
 export class IndexManager {
-  private static instance: IndexManager;
+  private static instance?: IndexManager;
 
-  private constructor() {
-    // Private constructor to enforce singleton pattern
-  }
+  private constructor() {}
 
   public static getInstance(): IndexManager {
-    if (!IndexManager.instance) {
-      IndexManager.instance = new IndexManager();
-    }
-    return IndexManager.instance;
+    return (IndexManager.instance ??= new IndexManager());
   }
 
   /**
-   * Get the optimal index parameters for a given dataset size and dimension.
-   *
-   * The first functional release only supports flat/exact indexes. This method
-   * therefore never recommends HNSW or IVF, regardless of dataset size or
-   * memory budget.
+   * Recommend index parameters: exact search for small datasets, HNSW once an
+   * exact scan becomes the dominant cost, unless its graph exceeds the budget.
    *
    * @param size - The number of vectors in the dataset
    * @param dimension - The dimension of the vectors
-   * @param memoryBudget - Reserved for future approximate backends
-   * @returns The optimal supported index parameters
+   * @param memoryBudget - Memory in bytes the index should not exceed
    */
   public getOptimalIndexParams(size: number, dimension: number, memoryBudget?: number): IndexParams {
-    void memoryBudget;
-
-    // Prefer the approximate backend once the dataset is large enough that an
-    // exact scan becomes the dominant retrieval cost.
-    if (size >= DEFAULT_HNSW_THRESHOLD) {
-      return {
-        type: IndexType.HNSW,
-        dimension,
-        metric: 'cosine',
-        M: 16,
-        efConstruction: 200,
-      };
-    }
-
-    return {
-      type: IndexType.FLAT,
+    const hnsw: IndexParams = {
+      type: IndexType.HNSW,
       dimension,
       metric: 'cosine',
+      M: DEFAULT_M,
+      efConstruction: DEFAULT_EF_CONSTRUCTION,
     };
+    const fits = memoryBudget === undefined || this.estimateMemoryUsage(hnsw, size) <= memoryBudget;
+    return size >= DEFAULT_HNSW_THRESHOLD && fits ? hnsw : { type: IndexType.FLAT, dimension, metric: 'cosine' };
   }
 
   /**
-   * Estimate the memory usage of a supported index.
+   * Estimate the memory in bytes used by the vectors and graph of an index.
    *
    * @param params - The index parameters
    * @param size - The number of vectors in the index
-   * @returns The estimated memory usage in bytes
    */
   public estimateMemoryUsage(params: IndexParams, size: number): number {
     this.assertSupportedParams(params);
     const vectorBytes = size * params.dimension * 4;
-    if (params.type === IndexType.HNSW) {
-      // Graph links: roughly size * M * 2 neighbours * 4 bytes.
-      const m = params.M ?? 16;
-      return vectorBytes + size * m * 2 * 4;
-    }
-    return vectorBytes;
+    // The base layer, which dominates, holds 2 * M links of 4 bytes per vector.
+    return params.type === IndexType.HNSW ? vectorBytes + size * (params.M ?? DEFAULT_M) * 2 * 4 : vectorBytes;
   }
 
-  /**
-   * Check if an index needs optimization.
-   *
-   * @param stats - The current index statistics
-   * @param options - The optimization options
-   * @returns Whether the index needs optimization
-   */
+  /** Whether an index exceeds any of the given limits. */
   public needsOptimization(stats: IndexStats, options: OptimizationOptions = {}): boolean {
-    // Check if the index is too large
-    if (options.maxIndexSize && stats.size > options.maxIndexSize) {
-      return true;
-    }
-
-    // Check if the index is using too much memory
-    if (options.targetMemoryUsage && stats.memoryUsage > options.targetMemoryUsage) {
-      return true;
-    }
-
-    // Check if the index has too many deleted vectors
-    if (options.rebuildThreshold && stats.parameters.deletedCount > stats.size * options.rebuildThreshold) {
-      return true;
-    }
-
-    return false;
+    const { maxIndexSize, targetMemoryUsage, rebuildThreshold } = options;
+    const deletedCount = Number(stats.parameters.deletedCount ?? 0);
+    return (
+      (maxIndexSize !== undefined && stats.size > maxIndexSize) ||
+      (targetMemoryUsage !== undefined && stats.memoryUsage > targetMemoryUsage) ||
+      (rebuildThreshold !== undefined && deletedCount > stats.size * rebuildThreshold)
+    );
   }
 
   /**
-   * Optimize an index.
+   * Recommend parameters for rebuilding an index that exceeds a limit. The
+   * metric and dimension never change, since that would change the results.
    *
-   * @param chunks - The chunks in the index
+   * @param chunks - The chunks in the index, including deleted ones
    * @param currentParams - The current index parameters
-   * @param options - The optimization options
-   * @returns The optimized index parameters
+   * @param options - The limits to respect
+   * @returns The parameters to rebuild with, or the current ones when no limit
+   * is exceeded or they are not supported
    */
   public optimizeIndex(chunks: Chunk[], currentParams: IndexParams, options: OptimizationOptions = {}): IndexParams {
     try {
-      this.assertSupportedParams(currentParams);
-
-      // Get the current index size
-      const size = chunks.length;
-
-      // If the index is empty, return the current parameters
-      if (size === 0) {
-        return currentParams;
-      }
-
-      // Get the dimension from the first chunk
-      const dimension = chunks[0].embedding.length;
-
-      // Estimate the current memory usage
-      const currentMemoryUsage = this.estimateMemoryUsage(currentParams, size);
-
-      // Check if optimization is needed
-      const currentStats: IndexStats = {
-        type: currentParams.type,
+      const { type, dimension, metric = 'cosine' } = currentParams;
+      const liveCount = chunks.filter(isIndexable).length;
+      const stats: IndexStats = {
+        type,
         dimension,
-        metric: currentParams.metric || 'cosine',
-        size,
-        memoryUsage: currentMemoryUsage,
-        parameters: {
-          ...currentParams,
-          deletedCount: 0,
-        },
+        metric,
+        size: chunks.length,
+        memoryUsage: this.estimateMemoryUsage(currentParams, chunks.length),
+        parameters: { ...currentParams, deletedCount: chunks.length - liveCount },
       };
-
-      if (!this.needsOptimization(currentStats, options)) {
+      if (liveCount === 0 || !this.needsOptimization(stats, options)) {
         return currentParams;
       }
 
-      // The only supported optimized backend is still flat/exact.
-      return this.getOptimalIndexParams(size, dimension, options.targetMemoryUsage);
+      const recommended = this.getOptimalIndexParams(liveCount, dimension, options.targetMemoryUsage);
+      return recommended.type === type ? { ...currentParams, metric } : { ...recommended, metric };
     } catch (error) {
-      errorHandler.handleError(
-        new VectorStoreError(`Index optimization failed: ${(error as Error).message}`, {
-          code: ErrorCodes.VECTOR_STORE_INITIALIZATION_FAILED,
-          details: {
-            error,
-          },
-          recoverable: true,
-        })
-      );
-
-      // Return the current parameters if optimization fails
+      this.report('optimization', error, {}, true);
       return currentParams;
     }
   }
 
   /**
-   * Rebuild a flat index artifact from chunks.
+   * Build an index artifact from chunks, replacing the one at `outputPath`.
+   * Redacted and deleted chunks are left out.
    *
-   * @param chunks - The chunks to include in the index
+   * An HNSW index becomes a flat artifact if hnswlib is unavailable; its
+   * `backend` field tells which one was written.
+   *
+   * @param chunks - The chunks to index
    * @param params - The index parameters
-   * @param outputPath - The path to save the index artifact
-   * @returns Whether the rebuild was successful
+   * @param outputPath - Where to save the artifact
+   * @returns Whether the artifact was written
    */
   public async rebuildIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<boolean> {
     try {
-      this.assertSupportedParams(params);
-      this.assertChunkDimensions(chunks, params.dimension);
-
-      if (params.type === IndexType.HNSW) {
-        return await this.rebuildHnswIndex(chunks, params, outputPath);
-      }
-
-      const artifact = this.createFlatArtifact(chunks, params);
-      await this.writeArtifact(outputPath, artifact);
-
+      await this.writeIndex(chunks, params, outputPath);
       return true;
     } catch (error) {
-      errorHandler.handleError(
-        new VectorStoreError(`Index rebuild failed: ${(error as Error).message}`, {
-          code: ErrorCodes.VECTOR_STORE_INITIALIZATION_FAILED,
-          details: {
-            outputPath,
-            error,
-          },
-          recoverable: false,
-        })
-      );
-
+      this.report('rebuild', error, { outputPath });
       return false;
     }
   }
 
   /**
-   * Merge multiple flat index artifacts.
+   * Merge index artifacts (flat, HNSW or both) into a new index of the type
+   * given by `params`. If several contain the same chunk, the last one wins.
    *
-   * @param indexPaths - The paths to the indices to merge
-   * @param outputPath - The path to save the merged index artifact
-   * @param params - The index parameters for the merged index
-   * @returns Whether the merge was successful
+   * @param indexPaths - The artifacts to merge; dimension and metric must match
+   * @param outputPath - Where to save the merged artifact
+   * @param params - The parameters of the merged index
+   * @returns Whether the merged artifact was written
    */
   public async mergeIndices(indexPaths: string[], outputPath: string, params: IndexParams): Promise<boolean> {
     try {
-      this.assertSupportedParams(params);
-
-      const artifacts = await Promise.all(indexPaths.map(indexPath => this.readArtifact(indexPath)));
-      const chunks = artifacts.flatMap(artifact => {
-        this.assertCompatibleArtifact(artifact, params);
-        return artifact.chunks;
-      });
-
-      return this.rebuildIndex(chunks, params, outputPath);
+      const chunks = new Map<string, Chunk>();
+      for (const indexPath of indexPaths) {
+        for (const chunk of (await this.readCompatible(indexPath, params)).chunks) {
+          chunks.set(chunk.id, chunk);
+        }
+      }
+      await this.writeIndex([...chunks.values()], params, outputPath);
+      return true;
     } catch (error) {
-      errorHandler.handleError(
-        new VectorStoreError(`Index merge failed: ${(error as Error).message}`, {
-          code: ErrorCodes.VECTOR_STORE_INITIALIZATION_FAILED,
-          details: {
-            indexPaths,
-            outputPath,
-            error,
-          },
-          recoverable: false,
-        })
-      );
-
+      this.report('merge', error, { indexPaths, outputPath });
       return false;
     }
   }
 
   /**
-   * Split a flat index artifact into multiple shard artifacts.
+   * Split an index artifact into shards of the type given by `params`, named
+   * `shard-<n>.<type>-index.json`.
    *
-   * @param indexPath - The path to the index to split
-   * @param outputDir - The directory to save the shards
+   * @param indexPath - The artifact to split; dimension and metric must match
+   * @param outputDir - The directory to save the shards in
    * @param numShards - The number of shards to create
-   * @param params - The index parameters for the shards
-   * @returns Whether the split was successful
+   * @param params - The parameters of the shards
+   * @returns Whether all shards were written
    */
   public async splitIndex(indexPath: string, outputDir: string, numShards: number, params: IndexParams): Promise<boolean> {
     try {
-      this.assertSupportedParams(params);
-
       if (!Number.isInteger(numShards) || numShards < 1) {
         throw new Error('numShards must be a positive integer');
       }
-
-      const artifact = await this.readArtifact(indexPath);
-      this.assertCompatibleArtifact(artifact, params);
-
-      await fs.promises.mkdir(outputDir, { recursive: true });
-
-      const shardSize = Math.ceil(artifact.chunks.length / numShards);
-      await Promise.all(
-        Array.from({ length: numShards }, async (_, shardIndex) => {
-          const start = shardIndex * shardSize;
-          const end = start + shardSize;
-          const shardChunks = artifact.chunks.slice(start, end);
-          const shardPath = path.join(outputDir, `shard-${shardIndex}.flat-index.json`);
-          await this.writeArtifact(shardPath, this.createFlatArtifact(shardChunks, params));
-        })
-      );
-
+      const { chunks } = await this.readCompatible(indexPath, params);
+      const shardSize = Math.ceil(chunks.length / numShards);
+      for (let shard = 0; shard < numShards; shard++) {
+        await this.writeIndex(
+          chunks.slice(shard * shardSize, (shard + 1) * shardSize),
+          params,
+          path.join(outputDir, `shard-${shard}.${params.type}-index.json`)
+        );
+      }
       return true;
     } catch (error) {
-      errorHandler.handleError(
-        new VectorStoreError(`Index split failed: ${(error as Error).message}`, {
-          code: ErrorCodes.VECTOR_STORE_INITIALIZATION_FAILED,
-          details: {
-            indexPath,
-            outputDir,
-            numShards,
-            error,
-          },
-          recoverable: false,
-        })
-      );
-
+      this.report('split', error, { indexPath, outputDir, numShards });
       return false;
     }
   }
 
+  /** Load a flat artifact. Throws when it is missing, corrupt or of another type. */
   public async loadFlatIndex(indexPath: string): Promise<FlatIndexArtifact> {
-    return this.readArtifact(indexPath);
-  }
-
-  /**
-   * Build a persisted HNSW index from chunks. Falls back to a flat artifact at
-   * the same path if the native hnswlib module is unavailable, so callers always
-   * get a usable, queryable index.
-   */
-  private async rebuildHnswIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<boolean> {
-    const hnsw = await this.loadHnsw();
-    if (!hnsw) {
-      // Graceful degradation: produce a flat index the search path can still use.
-      const artifact = this.createFlatArtifact(chunks, { ...params, type: IndexType.FLAT });
-      await this.writeArtifact(outputPath, artifact);
-      return true;
-    }
-
-    const metric = params.metric || 'cosine';
-    const M = params.M ?? 16;
-    const efConstruction = params.efConstruction ?? 200;
-
-    const index = new hnsw.HierarchicalNSW(this.hnswSpace(metric), params.dimension);
-    index.initIndex(Math.max(1, chunks.length), M, efConstruction);
-    chunks.forEach((chunk, label) => index.addPoint(chunk.embedding, label));
-
-    const binaryPath = `${outputPath}.hnsw`;
-    await fs.promises.mkdir(path.dirname(outputPath), { recursive: true });
-    index.writeIndexSync(binaryPath);
-
-    const sidecar: HnswIndexArtifact = {
-      schemaVersion: 1,
-      backend: IndexType.HNSW,
-      params: { type: IndexType.HNSW, dimension: params.dimension, metric, M, efConstruction },
-      size: chunks.length,
-      binary: path.basename(binaryPath),
-      chunks: chunks.map(chunk => ({
-        ...chunk,
-        embedding: [...chunk.embedding],
-        metadata: { ...chunk.metadata },
-        summaries: chunk.summaries.map(summary => ({ ...summary, concepts: [...summary.concepts] })),
-      })),
-      createdAt: new Date().toISOString(),
-    };
-
-    const tempPath = `${outputPath}.tmp`;
-    await fs.promises.writeFile(tempPath, JSON.stringify(sidecar, null, 2), 'utf-8');
-    await fs.promises.rename(tempPath, outputPath);
-    return true;
-  }
-
-  /**
-   * Approximate nearest-neighbour search over a persisted HNSW index.
-   *
-   * @param indexPath - Path to the HNSW sidecar written by {@link rebuildIndex}
-   * @param query - The query vector
-   * @param k - Number of neighbours to return
-   * @param efSearch - Optional search-time breadth (higher = more accurate/slower)
-   */
-  public async searchHnswIndex(indexPath: string, query: number[], k: number, efSearch?: number): Promise<IndexSearchHit[]> {
-    const sidecar = await this.readHnswArtifact(indexPath);
-    if (query.length !== sidecar.params.dimension) {
-      throw new Error(`Query dimension ${query.length} does not match index dimension ${sidecar.params.dimension}`);
-    }
-    if (sidecar.size === 0) {
-      return [];
-    }
-
-    const hnsw = await this.loadHnsw();
-    if (!hnsw) {
-      throw new Error('HNSW index present but hnswlib-node is unavailable to query it');
-    }
-
-    const index = new hnsw.HierarchicalNSW(this.hnswSpace(sidecar.params.metric), sidecar.params.dimension);
-    index.readIndexSync(path.join(path.dirname(indexPath), sidecar.binary));
-    if (typeof efSearch === 'number') {
-      index.setEf(efSearch);
-    }
-
-    const limit = Math.min(k, sidecar.size);
-    const { neighbors, distances } = index.searchKnn(query, limit);
-    return neighbors.map((label, i) => ({
-      chunk: sidecar.chunks[label],
-      score: this.scoreFromDistance(sidecar.params.metric, distances[i]),
-    })).filter(hit => !!hit.chunk);
-  }
-
-  private async readHnswArtifact(indexPath: string): Promise<HnswIndexArtifact> {
-    const data = await fs.promises.readFile(indexPath, 'utf-8');
-    const artifact = JSON.parse(data) as HnswIndexArtifact;
-    if (artifact.schemaVersion !== 1 || artifact.backend !== IndexType.HNSW || !Array.isArray(artifact.chunks)) {
-      throw new Error(`Invalid or unsupported HNSW index artifact: ${indexPath}`);
-    }
-    if (artifact.size !== artifact.chunks.length) {
-      throw new Error(`Corrupt HNSW index artifact: ${indexPath}`);
+    const artifact = await this.readArtifact(indexPath);
+    if (artifact.backend !== IndexType.FLAT) {
+      throw new Error(`Not a flat index artifact: ${indexPath}`);
     }
     return artifact;
   }
 
-  private assertSupportedParams(params: IndexParams): void {
-    if (params.type !== IndexType.FLAT && params.type !== IndexType.HNSW) {
-      throw new Error(`Index type "${params.type}" is not supported; use "flat" or "hnsw"`);
+  /**
+   * Nearest-neighbour search over an artifact written by {@link rebuildIndex}.
+   *
+   * Approximate for an HNSW index. Flat artifacts, and HNSW indexes whose graph
+   * cannot be loaded, are scanned exactly; scores are on the same scale.
+   *
+   * @param indexPath - Path to the index artifact
+   * @param query - The query vector
+   * @param k - Number of neighbours to return
+   * @param efSearch - Search breadth (higher is more accurate and slower);
+   * defaults to max(4k, 200)
+   */
+  public async searchHnswIndex(indexPath: string, query: number[], k: number, efSearch?: number): Promise<IndexSearchHit[]> {
+    if (efSearch !== undefined && !(Number.isInteger(efSearch) && efSearch > 0)) {
+      throw new Error('efSearch must be a positive integer');
     }
+    const artifact = await this.readArtifact(indexPath);
+    const { dimension, metric } = artifact.params;
+    if (query.length !== dimension) {
+      throw new Error(`Query dimension ${query.length} does not match index dimension ${dimension}`);
+    }
+    if (!query.every(Number.isFinite)) {
+      throw new Error('Query vector contains a value that is not a finite number');
+    }
+    const limit = Math.min(Math.floor(k), artifact.size);
+    if (!(limit > 0)) return [];
 
-    if (!Number.isInteger(params.dimension) || params.dimension <= 0) {
-      throw new Error('Index dimension must be a positive integer');
+    const approximate =
+      artifact.backend === IndexType.HNSW ? await this.searchGraph(indexPath, artifact, query, limit, efSearch) : undefined;
+    if (approximate) {
+      return approximate.filter(({ chunk }) => isIndexable(chunk)).slice(0, limit);
     }
-
-    const metric = params.metric || 'cosine';
-    if (!['cosine', 'euclidean', 'dot'].includes(metric)) {
-      throw new Error(`Unsupported metric: ${metric}`);
-    }
+    return artifact.chunks
+      .filter(isIndexable)
+      .map(chunk => ({ chunk, score: similarity(metric, query, chunk.embedding) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
   }
 
-  /** Map our metric names onto hnswlib space identifiers. */
-  private hnswSpace(metric: string): 'cosine' | 'ip' | 'l2' {
-    if (metric === 'dot') return 'ip';
-    if (metric === 'euclidean') return 'l2';
-    return 'cosine';
-  }
+  /** Search the HNSW graph. Undefined when it cannot be loaded. */
+  private async searchGraph(
+    indexPath: string,
+    artifact: HnswIndexArtifact,
+    query: number[],
+    limit: number,
+    efSearch?: number
+  ): Promise<IndexSearchHit[] | undefined> {
+    const { dimension, metric } = artifact.params;
+    // Checked even when hnswlib is missing: a manipulated name is never followed.
+    const binaryPath = this.binaryPath(indexPath, artifact.binary);
+    const hnsw = await loadHnsw();
+    if (!hnsw) return undefined;
 
-  /** Convert an hnswlib distance back into an ascending-is-better similarity score. */
-  private scoreFromDistance(metric: string, distance: number): number {
-    // cosine/ip distances are 1 - similarity; l2 is squared euclidean.
-    return metric === 'euclidean' ? 1 / (1 + distance) : 1 - distance;
-  }
-
-  private hnswModule: HnswModule | null | undefined;
-
-  /** Lazily load the native hnswlib module, caching the (possibly null) result. */
-  private async loadHnsw(): Promise<HnswModule | null> {
-    if (this.hnswModule !== undefined) {
-      return this.hnswModule;
-    }
+    const index = new hnsw.HierarchicalNSW(HNSW_SPACES[metric], dimension);
     try {
-      this.hnswModule = await import('hnswlib-node');
-    } catch {
-      this.hnswModule = null;
+      await index.readIndex(binaryPath);
+      if (index.getCurrentCount() !== artifact.size) {
+        throw new Error('the graph does not belong to this index');
+      }
+    } catch (error) {
+      this.report('graph loading', error, { indexPath }, true);
+      return undefined;
     }
-    return this.hnswModule;
+
+    // Artifacts of earlier versions can contain tombstones, which are dropped
+    // afterwards: fetch enough neighbours to still fill the result.
+    const wanted = Math.min(artifact.size, limit + artifact.chunks.filter(chunk => !isIndexable(chunk)).length);
+    index.setEf(Math.max(wanted, efSearch ?? Math.max(limit * 4, MIN_EF_SEARCH)));
+    const { neighbors, distances } = index.searchKnn(query, wanted);
+    return neighbors.map((label, i) => ({
+      chunk: artifact.chunks[label],
+      score: scoreFromDistance(metric, distances[i]),
+    }));
   }
 
-  private assertChunkDimensions(chunks: Chunk[], dimension: number): void {
-    for (const chunk of chunks) {
-      if (chunk.embedding.length !== dimension) {
-        throw new Error(`Chunk ${chunk.id} embedding dimension ${chunk.embedding.length} does not match index dimension ${dimension}`);
+  private async writeIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<void> {
+    this.assertSupportedParams(params);
+    const live = chunks.filter(isIndexable);
+    this.assertVectors(live, params.dimension);
+
+    const { dimension, metric = 'cosine' } = params;
+    const common = { schemaVersion: 1, size: live.length, createdAt: new Date().toISOString() } as const;
+    // Serialised before the first await, so the artifact is a consistent snapshot.
+    let artifact: IndexArtifact;
+    if (params.type === IndexType.HNSW) {
+      const { M = DEFAULT_M, efConstruction = DEFAULT_EF_CONSTRUCTION } = params;
+      // A new name each time: an interrupted rebuild can never pair the sidecar
+      // with the graph of a different build.
+      const binary = `${path.basename(outputPath)}.${randomUUID()}.hnsw`;
+      artifact = {
+        ...common,
+        backend: IndexType.HNSW,
+        params: { type: IndexType.HNSW, dimension, metric, M, efConstruction },
+        binary,
+        chunks: live,
+      };
+      const serialized = JSON.stringify(artifact);
+      const embeddings = live.map(chunk => chunk.embedding);
+      await ensurePrivateDir(path.dirname(outputPath));
+      const binaryPath = this.binaryPath(outputPath, binary);
+      if (await this.buildGraph(embeddings, artifact.params, binaryPath)) {
+        try {
+          await writeFileAtomic(outputPath, serialized);
+        } catch (error) {
+          await removeFile(binaryPath).catch(() => {});
+          throw error;
+        }
+        await this.removeStaleGraphs(outputPath, binary);
+        return;
+      }
+    }
+
+    artifact = {
+      ...common,
+      backend: IndexType.FLAT,
+      params: { type: IndexType.FLAT, dimension, metric },
+      entries: live.map((chunk, position) => ({ id: chunk.id, position })),
+      chunks: live,
+    };
+    const serialized = JSON.stringify(artifact);
+    await ensurePrivateDir(path.dirname(outputPath));
+    await writeFileAtomic(outputPath, serialized);
+    await this.removeStaleGraphs(outputPath);
+  }
+
+  /** Build and save an HNSW graph. False when hnswlib is unavailable. */
+  private async buildGraph(
+    embeddings: number[][],
+    { dimension, metric, M, efConstruction }: HnswIndexArtifact['params'],
+    binaryPath: string
+  ): Promise<boolean> {
+    const hnsw = await loadHnsw();
+    if (!hnsw) return false;
+
+    const index = new hnsw.HierarchicalNSW(HNSW_SPACES[metric], dimension);
+    index.initIndex(Math.max(1, embeddings.length), M, efConstruction);
+    for (let label = 0; label < embeddings.length; label++) {
+      index.addPoint(embeddings[label], label);
+      if (label % BUILD_BATCH === BUILD_BATCH - 1) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+
+    try {
+      // hnswlib creates files with default permissions, but keeps existing ones.
+      await fs.writeFile(binaryPath, '', { mode: PRIVATE_FILE_MODE, flag: 'wx' });
+      await index.writeIndex(binaryPath);
+    } catch (error) {
+      await removeFile(binaryPath).catch(() => {});
+      throw error;
+    }
+    return true;
+  }
+
+  /** Remove graphs of earlier builds of the same index; they hold old vectors. */
+  private async removeStaleGraphs(outputPath: string, current?: string): Promise<void> {
+    const directory = path.dirname(outputPath);
+    const prefix = `${path.basename(outputPath)}.`;
+    for (const name of await fs.readdir(directory)) {
+      // "<index>.hnsw" is the fixed name used by earlier versions.
+      const isGraph = name.startsWith(prefix) && /^([0-9a-f-]{36}\.)?hnsw$/.test(name.slice(prefix.length));
+      if (isGraph && name !== current) {
+        await removeFile(path.join(directory, name));
       }
     }
   }
 
-  private assertCompatibleArtifact(artifact: FlatIndexArtifact, params: IndexParams): void {
-    if (artifact.backend !== IndexType.FLAT || artifact.params.type !== IndexType.FLAT) {
-      throw new Error('Only flat index artifacts are supported');
+  /** Resolve the graph file of a sidecar, which must be next to it. */
+  private binaryPath(indexPath: string, binary: string): string {
+    const resolved = resolveInside(path.dirname(indexPath), binary);
+    if (/[/\\]/.test(binary)) {
+      throw new Error(`Invalid graph file name in index artifact: ${indexPath}`);
     }
-
-    if (artifact.params.dimension !== params.dimension) {
-      throw new Error(`Index dimension mismatch: expected ${params.dimension}, got ${artifact.params.dimension}`);
-    }
-
-    if (artifact.params.metric !== (params.metric || 'cosine')) {
-      throw new Error(`Index metric mismatch: expected ${params.metric || 'cosine'}, got ${artifact.params.metric}`);
-    }
+    return resolved;
   }
 
-  private createFlatArtifact(chunks: Chunk[], params: IndexParams): FlatIndexArtifact {
-    return {
-      schemaVersion: 1,
-      backend: IndexType.FLAT,
-      params: {
-        type: IndexType.FLAT,
-        dimension: params.dimension,
-        metric: params.metric || 'cosine',
-      },
-      size: chunks.length,
-      entries: chunks.map((chunk, position) => ({
-        id: chunk.id,
-        position,
-        embedding: [...chunk.embedding],
-      })),
-      chunks: chunks.map(chunk => ({
-        ...chunk,
-        embedding: [...chunk.embedding],
-        metadata: { ...chunk.metadata },
-        summaries: chunk.summaries.map(summary => ({
-          ...summary,
-          concepts: [...summary.concepts],
-        })),
-      })),
-      createdAt: new Date().toISOString(),
-    };
-  }
-
-  private async writeArtifact(outputPath: string, artifact: FlatIndexArtifact): Promise<void> {
-    const outputDir = path.dirname(outputPath);
-    await fs.promises.mkdir(outputDir, { recursive: true });
-
-    const tempPath = `${outputPath}.tmp`;
-    await fs.promises.writeFile(tempPath, JSON.stringify(artifact, null, 2), 'utf-8');
-    await fs.promises.rename(tempPath, outputPath);
-  }
-
-  private async readArtifact(indexPath: string): Promise<FlatIndexArtifact> {
-    const indexData = await fs.promises.readFile(indexPath, 'utf-8');
-    const artifact = JSON.parse(indexData) as FlatIndexArtifact;
-
-    if (artifact.schemaVersion !== 1 || artifact.backend !== IndexType.FLAT || !Array.isArray(artifact.entries) || !Array.isArray(artifact.chunks)) {
+  private async readArtifact(indexPath: string): Promise<IndexArtifact> {
+    const artifact = JSON.parse(await fs.readFile(indexPath, 'utf-8')) as IndexArtifact | null;
+    const supported =
+      artifact?.schemaVersion === 1 &&
+      artifact.backend === artifact.params?.type &&
+      Array.isArray(artifact.chunks) &&
+      (artifact.backend === IndexType.HNSW || Array.isArray((artifact as FlatIndexArtifact).entries));
+    if (!artifact || !supported) {
       throw new Error(`Invalid or unsupported index artifact: ${indexPath}`);
     }
-
-    if (artifact.entries.length !== artifact.chunks.length || artifact.size !== artifact.chunks.length) {
-      throw new Error(`Corrupt flat index artifact: ${indexPath}`);
+    if (
+      artifact.size !== artifact.chunks.length ||
+      (artifact.backend === IndexType.FLAT && artifact.entries.length !== artifact.size)
+    ) {
+      throw new Error(`Corrupt index artifact: ${indexPath}`);
     }
-
     this.assertSupportedParams(artifact.params);
-    this.assertChunkDimensions(artifact.chunks, artifact.params.dimension);
-
+    this.assertVectors(artifact.chunks.filter(isIndexable), artifact.params.dimension);
     return artifact;
+  }
+
+  /** Read an artifact that will be rebuilt with `params`. */
+  private async readCompatible(indexPath: string, params: IndexParams): Promise<IndexArtifact> {
+    this.assertSupportedParams(params);
+    const artifact = await this.readArtifact(indexPath);
+    const { dimension, metric } = artifact.params;
+    if (dimension !== params.dimension) {
+      throw new Error(`Index dimension mismatch: expected ${params.dimension}, got ${dimension}`);
+    }
+    if (metric !== (params.metric ?? 'cosine')) {
+      throw new Error(`Index metric mismatch: expected ${params.metric ?? 'cosine'}, got ${metric}`);
+    }
+    return artifact;
+  }
+
+  private assertSupportedParams({
+    type,
+    dimension,
+    metric = 'cosine',
+    M = DEFAULT_M,
+    efConstruction = DEFAULT_EF_CONSTRUCTION,
+  }: IndexParams): void {
+    if (type !== IndexType.FLAT && type !== IndexType.HNSW) {
+      throw new Error(`Index type "${type}" is not supported; use "flat" or "hnsw"`);
+    }
+    if (!Number.isInteger(dimension) || dimension <= 0) {
+      throw new Error('Index dimension must be a positive integer');
+    }
+    if (!Object.hasOwn(HNSW_SPACES, metric)) {
+      throw new Error(`Unsupported metric: ${metric}`);
+    }
+    if (type === IndexType.HNSW) {
+      if (!Number.isInteger(M) || M < 2 || !Number.isInteger(efConstruction) || efConstruction < 1) {
+        throw new Error('HNSW parameters M (at least 2) and efConstruction (at least 1) must be integers');
+      }
+    }
+  }
+
+  private assertVectors(chunks: Chunk[], dimension: number): void {
+    for (const { id, embedding } of chunks) {
+      if (embedding.length !== dimension) {
+        throw new Error(`Chunk ${id} embedding dimension ${embedding.length} does not match index dimension ${dimension}`);
+      }
+      if (!embedding.every(Number.isFinite)) {
+        throw new Error(`Chunk ${id} embedding contains a value that is not a finite number`);
+      }
+    }
+  }
+
+  private report(operation: string, error: unknown, details: Record<string, unknown>, recoverable = false): void {
+    errorHandler.handleError(
+      new VectorStoreError(`Index ${operation} failed: ${error instanceof Error ? error.message : String(error)}`, {
+        code: ErrorCodes.VECTOR_STORE_INITIALIZATION_FAILED,
+        details,
+        recoverable,
+        cause: error,
+      })
+    );
   }
 }
 
@@ -619,7 +588,7 @@ export const indexManager = IndexManager.getInstance();
  *
  * @param size - The number of vectors in the dataset
  * @param dimension - The dimension of the vectors
- * @param memoryBudget - Reserved for future approximate backends
+ * @param memoryBudget - Memory in bytes the index should not exceed
  * @returns The optimal supported index parameters
  */
 export function getOptimalIndexParams(size: number, dimension: number, memoryBudget?: number): IndexParams {
@@ -673,9 +642,9 @@ export function rebuildIndex(chunks: Chunk[], params: IndexParams, outputPath: s
 }
 
 /**
- * Utility function to run approximate nearest-neighbour search over an HNSW index
+ * Utility function to run nearest-neighbour search over an index artifact
  *
- * @param indexPath - Path to the HNSW sidecar artifact
+ * @param indexPath - Path to the index artifact
  * @param query - The query vector
  * @param k - Number of neighbours to return
  * @param efSearch - Optional search-time breadth

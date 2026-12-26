@@ -1,34 +1,55 @@
 import { promises as fs } from 'fs';
 import { dirname } from 'path';
-import { Vector, SearchResult, Chunk, MemoryFeedback, MemoryMetadata, DeletionStatus } from './types.js';
+import { Vector, SearchResult, Chunk, MemoryFeedback } from './types.js';
+import { cloneChunk } from './ChunkUtils.js';
+import {
+  applyMemoryFeedback,
+  effectiveMemoryWeight,
+  ensureMemoryMetadata,
+  recordAccess,
+  weightScore,
+} from './MemoryLifecycle.js';
 import { indexManager, IndexType } from '../utils/IndexManager.js';
+import { ensurePrivateDir, writeFileAtomic } from '../utils/FileUtils.js';
+import { isDeleted, isRetrievable, isTombstone } from '../utils/MemorySafety.js';
+
+export type SimilarityMetric = 'cosine' | 'euclidean' | 'dot';
 
 /**
- * Simple in-memory vector store implementation with basic search functionality.
+ * In-memory vector store with exact (linear scan) search.
  *
- * The first functional release uses exact flat indexing. Save operations persist
- * both the chunk payload and a real flat index artifact used by index-management
- * utilities. Approximate backends such as HNSW are intentionally unsupported
- * until they are wired into every rebuild, merge, split, save, and load path.
+ * Chunks are keyed by id: adding an id that is already present replaces it, so
+ * one update or erasure always reaches the only copy. Embeddings are kept as
+ * given; cosine similarity normalizes at scoring time.
+ *
+ * `save()` persists the chunk payload plus a flat index artifact for the
+ * index-management utilities. Large collections searched through MemoryManager
+ * use the approximate indexes of HierarchicalRetriever instead.
  */
 export class VectorStore {
-  private static readonly DEFAULT_MEMORY_WEIGHT = 1;
-  private static readonly DEFAULT_DECAY_RATE = 0.01;
-  private static readonly MIN_MEMORY_WEIGHT = 0.05;
-  private static readonly STALE_MEMORY_MULTIPLIER = 0.25;
-  private static readonly DAY_MS = 24 * 60 * 60 * 1000;
-
   private dimension: number;
   /**
    * When no explicit dimension is supplied, the store adopts the dimension of
-   * the first chunk it sees. This lets MemoryManager-created buckets work with
-   * any embedding function size while still validating consistency thereafter.
+   * the first embedding it sees. This lets MemoryManager-created buckets work
+   * with any embedding function while still validating consistency thereafter.
    */
   private autoDimension: boolean;
-  private metric: 'cosine' | 'euclidean' | 'dot';
-  private chunks: Chunk[] = [];
-  private dirty = false;
+  private metric: SimilarityMetric;
+  /** Insertion-ordered; replacing an id keeps its position. */
+  private chunks: Map<string, Chunk> = new Map();
   private path?: string;
+
+  /**
+   * @param dimension - The dimensionality of vectors to be stored
+   * @param metric - The similarity metric
+   * @param path - Optional path for persistence
+   */
+  constructor(dimension?: number, metric: SimilarityMetric = 'cosine', path?: string) {
+    this.autoDimension = dimension === undefined;
+    this.dimension = dimension ?? 1536;
+    this.metric = metric;
+    this.path = path;
+  }
 
   private getIndexPath(basePath: string): string {
     return `${basePath}.index.json`;
@@ -36,12 +57,8 @@ export class VectorStore {
 
   private async persistIndexArtifact(basePath: string): Promise<void> {
     const indexBuilt = await indexManager.rebuildIndex(
-      this.chunks,
-      {
-        type: IndexType.FLAT,
-        dimension: this.dimension,
-        metric: this.metric,
-      },
+      this.indexableChunks(),
+      { type: IndexType.FLAT, dimension: this.dimension, metric: this.metric },
       this.getIndexPath(basePath)
     );
 
@@ -50,49 +67,11 @@ export class VectorStore {
     }
   }
 
-  /**
-   * Create a new VectorStore instance
-   *
-   * @param dimension - The dimensionality of vectors to be stored
-   * @param metric - The distance metric to use ('cosine', 'euclidean', or 'dot')
-   * @param path - Optional path for persistence
-   */
-  constructor(
-    dimension?: number,
-    metric: 'cosine' | 'euclidean' | 'dot' = 'cosine',
-    path?: string
-  ) {
-    this.autoDimension = dimension === undefined;
-    this.dimension = dimension ?? 1536;
-    this.metric = metric;
-    this.path = path;
+  /** Chunks that can be scored; tombstones carry an empty embedding. */
+  private indexableChunks(): Chunk[] {
+    return Array.from(this.chunks.values()).filter(chunk => !isTombstone(chunk) && chunk.embedding.length > 0);
   }
 
-  /**
-   * Adopt the dimension from the first observed vector when running in
-   * auto-dimension mode (no explicit dimension was configured).
-   */
-  private adoptDimensionIfNeeded(vector: Vector): void {
-    if (this.autoDimension && this.chunks.length === 0 && vector.length > 0) {
-      this.dimension = vector.length;
-      this.autoDimension = false;
-    }
-  }
-
-  /**
-   * Normalize a vector to unit length (L2 norm)
-   */
-  private normalizeVector(vector: Vector): Vector {
-    if (this.metric !== 'cosine') return vector;
-
-    const norm = Math.sqrt(vector.reduce((sum, val) => sum + val * val, 0));
-    if (norm === 0) return vector;
-    return vector.map(val => val / norm);
-  }
-
-  /**
-   * Calculate the distance between two vectors based on the metric
-   */
   private validateDimension(vector: Vector, label: string): void {
     if (vector.length !== this.dimension) {
       throw new Error(
@@ -101,323 +80,205 @@ export class VectorStore {
     }
   }
 
+  /**
+   * Validate an embedding before it is stored. Tombstones (and chunks without
+   * an embedding) are stored for their lifecycle markers but never scored.
+   */
+  public assertAccepts(chunk: Chunk): void {
+    if (chunk.embedding.length > 0 && !this.autoDimension) {
+      this.validateDimension(chunk.embedding, 'Chunk embedding');
+    }
+  }
+
   public calculateSimilarity(a: Vector, b: Vector): number {
     if (a.length !== b.length) {
       throw new Error('Vectors must have the same dimension');
     }
 
+    let dot = 0;
+    let normA = 0;
+    let normB = 0;
+    let squaredDistance = 0;
+    for (let i = 0; i < a.length; i++) {
+      dot += a[i] * b[i];
+      normA += a[i] * a[i];
+      normB += b[i] * b[i];
+      squaredDistance += (a[i] - b[i]) ** 2;
+    }
+
     switch (this.metric) {
-      case 'cosine': {
-        // For cosine similarity, we use the dot product of normalized vectors
-        const normA = this.normalizeVector(a);
-        const normB = this.normalizeVector(b);
-        return normA.reduce((sum, val, i) => sum + val * normB[i], 0);
-      }
-      case 'euclidean': {
-        // For Euclidean distance, smaller is better
-        const sum = a.reduce((sum, val, i) => sum + Math.pow(val - b[i], 2), 0);
-        return -Math.sqrt(sum); // Negate so that higher values are better
-      }
-      case 'dot': {
-        // Dot product, higher is better
-        return a.reduce((sum, val, i) => sum + val * b[i], 0);
-      }
+      case 'cosine':
+        return normA === 0 || normB === 0 ? 0 : dot / Math.sqrt(normA * normB);
+      case 'euclidean':
+        return -Math.sqrt(squaredDistance); // Negated so that higher is better
+      case 'dot':
+        return dot;
       default:
         throw new Error(`Unsupported metric: ${this.metric}`);
     }
   }
 
   /**
-   * Create a defensive copy of a chunk so callers cannot mutate the store's
-   * internal state through returned chunk references.
-   */
-  private cloneChunk(chunk: Chunk): Chunk {
-    return {
-      ...chunk,
-      embedding: [...chunk.embedding],
-      metadata: {
-        ...chunk.metadata,
-        tags: [...chunk.metadata.tags],
-      },
-      summaries: chunk.summaries.map(summary => ({
-        ...summary,
-        concepts: [...summary.concepts],
-      })),
-      memory: chunk.memory ? { ...chunk.memory } : undefined,
-    };
-  }
-
-  /**
-   * Ensure older persisted chunks have lifecycle metadata.
-   */
-  private ensureMemoryMetadata(chunk: Chunk, now: Date = new Date()): MemoryMetadata {
-    if (!chunk.memory) {
-      chunk.memory = {
-        weight: VectorStore.DEFAULT_MEMORY_WEIGHT,
-        lastAccessedAt: chunk.metadata.timestamp || now.toISOString(),
-        accessCount: 0,
-        decayRate: VectorStore.DEFAULT_DECAY_RATE,
-      };
-    }
-
-    chunk.memory.weight = typeof chunk.memory.weight === 'number'
-      ? chunk.memory.weight
-      : VectorStore.DEFAULT_MEMORY_WEIGHT;
-    chunk.memory.lastAccessedAt = chunk.memory.lastAccessedAt || chunk.metadata.timestamp || now.toISOString();
-    chunk.memory.accessCount = typeof chunk.memory.accessCount === 'number'
-      ? chunk.memory.accessCount
-      : 0;
-    chunk.memory.decayRate = typeof chunk.memory.decayRate === 'number'
-      ? chunk.memory.decayRate
-      : VectorStore.DEFAULT_DECAY_RATE;
-
-    return chunk.memory;
-  }
-
-  /**
-   * Calculate an effective retrieval weight with exponential time decay.
-   */
-  private getEffectiveMemoryWeight(chunk: Chunk, now: Date = new Date()): number {
-    const memory = this.ensureMemoryMetadata(chunk, now);
-    const lastAccessedAt = Date.parse(memory.lastAccessedAt);
-    const elapsedDays = Number.isNaN(lastAccessedAt)
-      ? 0
-      : Math.max(0, (now.getTime() - lastAccessedAt) / VectorStore.DAY_MS);
-    const decayedWeight = memory.weight * Math.exp(-memory.decayRate * elapsedDays);
-    const lifecycleMultiplier = memory.invalidatedAt ? VectorStore.STALE_MEMORY_MULTIPLIER : 1;
-
-    return Math.max(VectorStore.MIN_MEMORY_WEIGHT, decayedWeight * lifecycleMultiplier);
-  }
-
-  /**
-   * Blend vector similarity with decayed memory confidence/lifecycle weight.
-   */
-  private calculateRetrievalScore(queryVector: Vector, chunk: Chunk, now: Date = new Date()): number {
-    const semanticScore = this.calculateSimilarity(queryVector, chunk.embedding);
-    return semanticScore * this.getEffectiveMemoryWeight(chunk, now);
-  }
-
-  /**
-   * Mark a chunk as accessed after retrieval.
-   */
-  private recordChunkAccess(chunk: Chunk, now: Date = new Date()): void {
-    const memory = this.ensureMemoryMetadata(chunk, now);
-    memory.lastAccessedAt = now.toISOString();
-    memory.accessCount += 1;
-    this.dirty = true;
-  }
-
-  /**
-   * Add a chunk to the vector store
+   * Add a chunk, or replace the chunk that already has its id.
    *
-   * @param chunk - The chunk to add
-   * @returns The internal ID assigned to the chunk
+   * @returns The chunk's position in insertion order
    */
   public addChunk(chunk: Chunk): number {
-    // Redacted/deleted tombstones carry an empty embedding by design. Store them
-    // (so lifecycle markers survive a restart) but skip dimension validation and
-    // normalization — search excludes them, so they never need to be scorable.
-    const isTombstone = chunk.embedding.length === 0;
+    const position = this.chunks.has(chunk.id)
+      ? Array.from(this.chunks.keys()).indexOf(chunk.id)
+      : this.chunks.size;
+    this.put(chunk);
+    return position;
+  }
 
-    if (!isTombstone) {
-      this.adoptDimensionIfNeeded(chunk.embedding);
-      this.validateDimension(chunk.embedding, 'Chunk embedding');
+  private put(chunk: Chunk): void {
+    this.assertAccepts(chunk);
+    if (this.autoDimension && chunk.embedding.length > 0) {
+      this.dimension = chunk.embedding.length;
+      this.autoDimension = false;
     }
-
-    const storedChunk = this.cloneChunk(chunk);
-
-    // Make sure the embedding is normalized if using cosine similarity
-    if (!isTombstone && this.metric === 'cosine') {
-      storedChunk.embedding = this.normalizeVector(storedChunk.embedding);
-    }
-
-    this.ensureMemoryMetadata(storedChunk);
-
-    this.chunks.push(storedChunk);
-    this.dirty = true;
-    return this.chunks.length - 1;
+    const stored = cloneChunk(chunk);
+    ensureMemoryMetadata(stored);
+    this.chunks.set(stored.id, stored);
   }
 
   /**
-   * Add multiple chunks to the vector store
+   * Add multiple chunks. Every chunk is validated first, so a bad one leaves the
+   * store unchanged.
    *
-   * @param chunks - The chunks to add
-   * @returns The internal IDs assigned to the chunks
+   * @returns The chunks' positions in insertion order
    */
   public addChunks(chunks: Chunk[]): number[] {
+    const dimension = this.autoDimension
+      ? chunks.find(chunk => chunk.embedding.length > 0)?.embedding.length
+      : this.dimension;
+    for (const chunk of chunks) {
+      if (chunk.embedding.length > 0 && chunk.embedding.length !== dimension) {
+        throw new Error(`Chunk embedding dimension mismatch: expected ${dimension}, received ${chunk.embedding.length}`);
+      }
+    }
     return chunks.map(chunk => this.addChunk(chunk));
   }
 
   /**
-   * Get every chunk in insertion order.
-   *
-   * Returned chunks are defensive copies, so mutating them will not affect the
-   * chunks held by this vector store. Deleted chunks are excluded unless
-   * `includeDeleted` is set.
+   * Get copies of all chunks in insertion order.
    *
    * @param includeDeleted - Whether to include chunks marked as deleted
-   * @returns A copy of all stored chunks
    */
   public getAllChunks(includeDeleted: boolean = false): Chunk[] {
-    return this.chunks
-      .filter(chunk => includeDeleted || chunk.metadata.deletionStatus !== DeletionStatus.DELETED)
-      .map(chunk => {
-        this.ensureMemoryMetadata(chunk);
-        return this.cloneChunk(chunk);
-      });
+    return this.liveChunks(includeDeleted).map(cloneChunk);
   }
 
   /**
-   * Search for chunks similar to the query vector
+   * The stored chunks themselves, without copying.
+   *
+   * @internal For read-only use inside the library; never hand these to callers.
+   */
+  public liveChunks(includeDeleted: boolean = true): Chunk[] {
+    const chunks = Array.from(this.chunks.values());
+    return includeDeleted ? chunks : chunks.filter(chunk => !isDeleted(chunk));
+  }
+
+  /** @internal The stored chunk itself, without copying. */
+  public liveChunk(chunkId: string): Chunk | undefined {
+    return this.chunks.get(chunkId);
+  }
+
+  /**
+   * Search for the chunks most similar to the query vector. Deleted, redacted
+   * and expired memories are never returned.
    *
    * @param queryVector - The query vector
    * @param k - The number of results to return
-   * @returns The search results, sorted by similarity
+   * @param options.recordAccess - Whether returned chunks count as accessed (default true)
+   * @returns Copies of the best matches, sorted by weighted similarity
    */
-  public search(queryVector: Vector, k: number = 10): SearchResult[] {
-    if (this.chunks.length === 0) {
+  public search(queryVector: Vector, k: number = 10, options: { recordAccess?: boolean } = {}): SearchResult[] {
+    const now = new Date();
+    const candidates = this.indexableChunks().filter(chunk => isRetrievable(chunk, now));
+    if (candidates.length === 0) {
       return [];
     }
 
     this.validateDimension(queryVector, 'Query vector');
 
-    const now = new Date();
-
-    // Exclude deleted and redacted memories (redacted chunks carry an empty
-    // embedding and must never be scored), and defensively skip any chunk whose
-    // embedding dimension does not match the query so one bad vector can never
-    // throw and take down the whole search. Then score by similarity blended
-    // with decayed memory weight.
-    const results = this.chunks
-      .filter(chunk =>
-        chunk.metadata.deletionStatus !== DeletionStatus.DELETED &&
-        chunk.metadata.deletionStatus !== DeletionStatus.REDACTED &&
-        chunk.embedding.length === queryVector.length)
+    return candidates
       .map(chunk => ({
         chunk,
-        score: this.calculateRetrievalScore(queryVector, chunk, now),
-      }));
-
-    // Sort by score (descending)
-    results.sort((a, b) => b.score - a.score);
-
-    // Return top k results and record access on surfaced memories.
-    return results.slice(0, k).map(({ chunk, score }) => {
-      this.recordChunkAccess(chunk, now);
-      return { chunk, score };
-    });
+        score: weightScore(this.calculateSimilarity(queryVector, chunk.embedding), effectiveMemoryWeight(chunk, now)),
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.max(0, k))
+      .map(({ chunk, score }) => {
+        if (options.recordAccess !== false) recordAccess(chunk, now);
+        return { chunk: cloneChunk(chunk), score };
+      });
   }
 
-  /**
-   * Find a chunk by its public ID.
-   */
+  /** Whether any retrievable chunk exists, and whether it can be compared to a query of this size. */
+  public scorability(dimension: number, now: Date = new Date()): 'none' | 'match' | 'mismatch' {
+    if (!this.indexableChunks().some(chunk => isRetrievable(chunk, now))) return 'none';
+    return dimension === this.dimension ? 'match' : 'mismatch';
+  }
+
+  /** Search and include how many stored vectors were evaluated. */
+  public searchWithStats(queryVector: Vector, k: number = 10): { results: SearchResult[]; candidatesScanned: number } {
+    const candidatesScanned = this.indexableChunks().length;
+    return { results: this.search(queryVector, k), candidatesScanned };
+  }
+
+  /** Get a copy of a chunk by its public ID. */
   public getChunk(chunkId: string): Chunk | undefined {
-    const chunk = this.chunks.find(candidate => candidate.id === chunkId);
-    if (chunk) {
-      this.ensureMemoryMetadata(chunk);
-    }
-    return chunk;
+    const chunk = this.chunks.get(chunkId);
+    return chunk && cloneChunk(chunk);
   }
 
   /**
    * Record explicit user feedback for a memory without deleting rebutted content.
+   *
+   * @returns A copy of the updated chunk, or undefined if it is not stored here
    */
   public recordMemoryFeedback(chunkId: string, feedback: MemoryFeedback): Chunk | undefined {
-    const chunk = this.getChunk(chunkId);
-    if (!chunk) {
+    const chunk = this.chunks.get(chunkId);
+    if (!chunk || isTombstone(chunk)) {
       return undefined;
     }
-
-    const now = new Date();
-    const memory = this.ensureMemoryMetadata(chunk, now);
-
-    switch (feedback) {
-      case 'approve':
-        memory.weight = Math.min(2, memory.weight + 0.15);
-        delete memory.invalidatedAt;
-        break;
-      case 'neutral':
-        memory.weight = Math.max(VectorStore.MIN_MEMORY_WEIGHT, memory.weight * 0.98);
-        break;
-      case 'rebut':
-        memory.weight = Math.max(VectorStore.MIN_MEMORY_WEIGHT, memory.weight * 0.35);
-        memory.invalidatedAt = now.toISOString();
-        break;
-      default:
-        throw new Error(`Unsupported feedback: ${feedback}`);
-    }
-
-    memory.lastAccessedAt = now.toISOString();
-    this.dirty = true;
-    return chunk;
+    applyMemoryFeedback(chunk, feedback);
+    return cloneChunk(chunk);
   }
 
-  /**
-   * Get a copy of all chunks in insertion order.
-   */
-  public getChunks(): Chunk[] {
-    return [...this.chunks];
-  }
-
-
-  /**
-   * Search and include how many stored vectors were evaluated.
-   */
-  public searchWithStats(queryVector: Vector, k: number = 10): { results: SearchResult[]; candidatesScanned: number } {
-    return {
-      results: this.search(queryVector, k),
-      candidatesScanned: this.chunks.length
-    };
-  }
-
-  /**
-   * Replace a chunk by ID.
-   */
+  /** Replace a chunk by ID. Returns false if it is not stored here. */
   public updateChunk(chunk: Chunk): boolean {
-    const index = this.chunks.findIndex(existing => existing.id === chunk.id);
-    if (index === -1) {
+    if (!this.chunks.has(chunk.id)) {
       return false;
     }
-
-    this.chunks[index] = chunk;
-    this.dirty = true;
+    this.put(chunk);
     return true;
   }
 
-  /**
-   * Get the number of chunks in the store
-   */
-  public size(includeDeleted: boolean = true): number {
-    return this.getAllChunks(includeDeleted).length;
+  /** Remove a chunk by ID. Returns false if it is not stored here. */
+  public removeChunk(chunkId: string): boolean {
+    return this.chunks.delete(chunkId);
   }
 
-  /**
-   * Save the vector store to a file
-   */
+  /** The number of chunks in the store. */
+  public size(includeDeleted: boolean = true): number {
+    return includeDeleted ? this.chunks.size : this.liveChunks(false).length;
+  }
+
+  /** Save the vector store to `<path>.json` plus a flat index artifact. */
   public async save(path?: string): Promise<void> {
     const savePath = path || this.path;
     if (!savePath) {
       throw new Error('No path specified for saving');
     }
 
-    // Create directory if it doesn't exist
-    await fs.mkdir(dirname(savePath), { recursive: true });
-
-    // Save chunks
-    await fs.writeFile(
-      `${savePath}.json`,
-      JSON.stringify(this.chunks, null, 2),
-      'utf-8'
-    );
-
+    await ensurePrivateDir(dirname(savePath));
+    await writeFileAtomic(`${savePath}.json`, JSON.stringify(Array.from(this.chunks.values()), null, 2));
     await this.persistIndexArtifact(savePath);
-
-    this.dirty = false;
   }
 
-  /**
-   * Load the vector store from a file
-   */
+  /** Load the vector store from a file. The store is unchanged if loading fails. */
   public async load(path?: string): Promise<void> {
     const loadPath = path || this.path;
     if (!loadPath) {
@@ -425,38 +286,33 @@ export class VectorStore {
     }
 
     try {
-      // Load chunks
-      const chunksData = await fs.readFile(
-        `${loadPath}.json`,
-        'utf-8'
-      );
-      this.chunks = JSON.parse(chunksData) as Chunk[];
-
-      // Adopt dimension from persisted data when running in auto-dimension mode.
-      if (this.autoDimension && this.chunks.length > 0 && this.chunks[0].embedding.length > 0) {
-        this.dimension = this.chunks[0].embedding.length;
-        this.autoDimension = false;
+      const parsed: unknown = JSON.parse(await fs.readFile(`${loadPath}.json`, 'utf-8'));
+      if (!Array.isArray(parsed)) {
+        throw new Error('file does not contain a list of chunks');
       }
 
-      for (const chunk of this.chunks) {
-        if (chunk.embedding.length !== this.dimension) {
-          throw new Error(`Loaded chunk ${chunk.id} embedding dimension ${chunk.embedding.length} does not match store dimension ${this.dimension}`);
-        }
-        this.ensureMemoryMetadata(chunk);
-      }
+      const loaded = new VectorStore(this.autoDimension ? undefined : this.dimension, this.metric);
+      loaded.addChunks(parsed as Chunk[]);
+      this.chunks = loaded.chunks;
+      this.dimension = loaded.dimension;
+      this.autoDimension = loaded.autoDimension;
 
-      try {
-        const artifact = await indexManager.loadFlatIndex(this.getIndexPath(loadPath));
-        if (artifact.params.dimension !== this.dimension || artifact.params.metric !== this.metric || artifact.size !== this.chunks.length) {
-          await this.persistIndexArtifact(loadPath);
-        }
-      } catch {
+      if (!(await this.hasCurrentIndexArtifact(loadPath))) {
         await this.persistIndexArtifact(loadPath);
       }
-
-      this.dirty = false;
     } catch (error) {
-      throw new Error(`Failed to load vector store: ${error}`);
+      throw new Error(`Failed to load vector store: ${error}`, { cause: error });
+    }
+  }
+
+  private async hasCurrentIndexArtifact(basePath: string): Promise<boolean> {
+    try {
+      const artifact = await indexManager.loadFlatIndex(this.getIndexPath(basePath));
+      return artifact.params.dimension === this.dimension
+        && artifact.params.metric === this.metric
+        && artifact.size === this.indexableChunks().length;
+    } catch {
+      return false;
     }
   }
 }

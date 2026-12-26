@@ -8,38 +8,68 @@
  *
  * The flat index mirrors the exact cosine scoring used by
  * src/core/VectorStore.ts (normalized dot product). The approximate index uses
- * hnswlib-node with the same cosine space, which is already a project
- * dependency. No network or API keys are required.
+ * hnswlib-node, an optional dependency, with the same cosine space. No network
+ * or API keys are required.
  *
- * Run:  npm run bench:retrieval
- * Or:   node scripts/retrieval-benchmark.mjs [--sizes 1000,10000,100000] [--dim 128] [--k 10] [--queries 200]
+ * Run:  npm run bench:retrieval -- [options]
+ *
+ * Options, all taking positive whole numbers:
+ *   --sizes 1000,10000,100000   corpus sizes
+ *   --dim 128                   vector dimensions
+ *   --k 10                      neighbors per query
+ *   --queries 200               queries per corpus size
+ *   --seed 1337                 seed of the random vectors
+ *   --ef-search 100             HNSW candidates examined per query
  */
 
-import { createRequire } from 'module';
+import { createRequire } from 'node:module';
+import { parseArgs } from 'node:util';
 
-const require = createRequire(import.meta.url);
-const hnswlib = require('hnswlib-node');
+function loadHnswlib() {
+  try {
+    return createRequire(import.meta.url)('hnswlib-node');
+  } catch (error) {
+    console.error(`This benchmark needs the optional native package hnswlib-node: ${error.message}`);
+    process.exit(1);
+  }
+}
+
+const hnswlib = loadHnswlib();
 
 // ---------------------------------------------------------------------------
 // Config (overridable via CLI flags)
 // ---------------------------------------------------------------------------
-function parseArgs(argv) {
-  const args = { sizes: [1000, 10000, 100000], dim: 128, k: 10, queries: 200, seed: 1337 };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--sizes') args.sizes = argv[++i].split(',').map(Number);
-    else if (a === '--dim') args.dim = Number(argv[++i]);
-    else if (a === '--k') args.k = Number(argv[++i]);
-    else if (a === '--queries') args.queries = Number(argv[++i]);
-    else if (a === '--seed') args.seed = Number(argv[++i]);
-  }
-  return args;
+function readConfig() {
+  const { values } = parseArgs({
+    options: {
+      sizes: { type: 'string', default: '1000,10000,100000' },
+      dim: { type: 'string', default: '128' },
+      k: { type: 'string', default: '10' },
+      queries: { type: 'string', default: '200' },
+      seed: { type: 'string', default: '1337' },
+      'ef-search': { type: 'string', default: '100' },
+    },
+  });
+  const number = (name, raw = values[name]) => {
+    const value = /^\d+$/.test(raw) ? Number(raw) : 0;
+    if (value < 1) throw new Error(`--${name} takes positive whole numbers, not "${raw}"`);
+    return value;
+  };
+  const config = {
+    sizes: values.sizes.split(',').map((size) => number('sizes', size.trim())),
+    dim: number('dim'),
+    k: number('k'),
+    queries: number('queries'),
+    seed: number('seed'),
+    efSearch: number('ef-search'),
+  };
+  if (config.sizes.some((size) => size < config.k)) throw new Error('--sizes must not be smaller than --k');
+  return config;
 }
 
-// HNSW build/query parameters (typical defaults for ANN benchmarks).
+// HNSW build parameters (typical defaults for ANN benchmarks).
 const HNSW_M = 16;
 const HNSW_EF_CONSTRUCTION = 200;
-const HNSW_EF_SEARCH = 100;
 
 // ---------------------------------------------------------------------------
 // Deterministic PRNG (mulberry32) so numbers are reproducible across runs.
@@ -115,7 +145,7 @@ function summarizeLatency(samplesNs) {
 // Benchmark one corpus size.
 // ---------------------------------------------------------------------------
 function benchSize(N, cfg) {
-  const { dim, k, queries, seed } = cfg;
+  const { dim, k, queries, seed, efSearch } = cfg;
   const rand = mulberry32(seed + N);
 
   // Build the flat corpus as a single contiguous Float32Array.
@@ -123,17 +153,17 @@ function benchSize(N, cfg) {
   const hnsw = new hnswlib.HierarchicalNSW('cosine', dim);
   hnsw.initIndex(N, HNSW_M, HNSW_EF_CONSTRUCTION);
 
-  const buildStart = process.hrtime.bigint();
-  const tmp = new Float32Array(dim);
+  let buildMs = 0;
   for (let i = 0; i < N; i++) {
     const v = randomUnitVector(rand, dim);
     corpus.set(v, i * dim);
     // hnswlib wants a plain array.
-    hnsw.addPoint(Array.from(v), i);
+    const point = Array.from(v);
+    const start = process.hrtime.bigint();
+    hnsw.addPoint(point, i);
+    buildMs += Number(process.hrtime.bigint() - start) / 1e6;
   }
-  void tmp;
-  const buildMs = Number(process.hrtime.bigint() - buildStart) / 1e6;
-  hnsw.setEf(HNSW_EF_SEARCH);
+  hnsw.setEf(efSearch);
 
   // Generate query set (held out from the corpus PRNG stream).
   const qrand = mulberry32(seed * 31 + N);
@@ -176,11 +206,11 @@ function fmt(n, digits = 3) {
 }
 
 function main() {
-  const cfg = parseArgs(process.argv.slice(2));
+  const cfg = readConfig();
   console.log('InfiniteContext retrieval benchmark');
   console.log(
     `dim=${cfg.dim}  k=${cfg.k}  queries=${cfg.queries}  metric=cosine  ` +
-      `HNSW(M=${HNSW_M}, efConstruction=${HNSW_EF_CONSTRUCTION}, efSearch=${HNSW_EF_SEARCH})`
+      `HNSW(M=${HNSW_M}, efConstruction=${HNSW_EF_CONSTRUCTION}, efSearch=${cfg.efSearch})`
   );
   console.log(`node=${process.version}  platform=${process.platform}/${process.arch}`);
   console.log('');
@@ -209,4 +239,9 @@ function main() {
   }
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}

@@ -35,4 +35,50 @@ describe('ProfileMemoryExtractor', () => {
     expect(profile?.emotionalState).toEqual([]);
     expect(profile?.preferences[0].value).toBe('bullet lists');
   });
+
+  const values = (content: string) => {
+    const profile = new ProfileMemoryExtractor().extractProfileMemory({ content });
+    return profile
+      ? [...profile.preferences, ...profile.interests, ...profile.emotionalState, ...profile.behavioralPatterns].map(f => f.value)
+      : [];
+  };
+
+  it('keeps dots inside a value', () => {
+    expect(values('I like Node.js and React.')).toEqual(['Node.js and React']);
+    expect(values('I prefer version 3.5 of it')).toEqual(['version 3.5 of it']);
+    expect(values('I like Dr. Pepper. It is sweet.')).toEqual(['Dr. Pepper']);
+  });
+
+  it('does not store questions or conditions as facts', () => {
+    expect(values('Do I like tea?')).toEqual([]);
+    expect(values('What if I prefer tea')).toEqual([]);
+    expect(values('Why do I always lose keys?')).toEqual([]);
+    expect(values('I like tea, what should I try next?')).toEqual(['tea']);
+  });
+
+  it('understands curly apostrophes', () => {
+    expect(values('I’m interested in chess')).toEqual(['chess']);
+    expect(values('I’m anxious today')).toEqual(['anxious']);
+  });
+
+  it('separates statements in one sentence, drops repeats and courtesies', () => {
+    expect(values('I like tea and I like jazz. I like tea.')).toEqual(['tea', 'jazz']);
+    expect(values('I am happy to help')).toEqual([]);
+  });
+
+  it('cuts very long values at a word', () => {
+    const [value] = values(`I like ${'lanterns '.repeat(60)}`);
+    expect(value.length).toBeLessThanOrEqual(120);
+    expect(value).toMatch(/lanterns…$/);
+  });
+
+  it('keeps privacy settings that an update leaves out or undefined', () => {
+    const extractor = new ProfileMemoryExtractor({ profilePrivacy: { disabledFieldKeys: ['favorite'] } });
+    expect(extractor.setProfilePrivacy({ enabled: undefined, disabledFields: ['interests'] })).toEqual({
+      enabled: true, disabledFields: ['interests'], disabledFieldKeys: ['favorite'],
+    });
+    expect(extractor.extractProfileMemory({ content: 'My favorite tea is oolong. I am interested in chess.' })).toBeNull();
+    extractor.setProfilePrivacy({ enabled: false });
+    expect(extractor.extractProfileMemory({ content: 'I like tea.' })).toBeNull();
+  });
 });

@@ -19,7 +19,7 @@ async function withTempBase<T>(fn: (basePath: string) => Promise<T>): Promise<T>
 /** Read every stored blob (excluding .meta sidecars) as raw text. */
 async function readAllBlobs(basePath: string): Promise<string> {
   const storageDir = path.join(basePath, 'storage');
-  let names: string[] = [];
+  let names: string[];
   try {
     names = await fs.readdir(storageDir);
   } catch {

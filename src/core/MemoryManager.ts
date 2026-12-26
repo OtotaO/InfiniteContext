@@ -1,1015 +1,1394 @@
-import { promises as fs } from 'fs';
-import { v4 as uuidv4 } from 'uuid';
-import { Bucket, BucketChangeEvent } from './Bucket.js';
-import { BucketConfig, Chunk, ChunkLocation, ChunkSummary, MemoryFeedback, HierarchicalSearchResponse, Metadata, SearchResult, StorageTier, UserProfileMemory, UserProfileMemoryField, UserProfileMemoryFieldCategory, UserProfilePrivacySettings, UserProfileSnippet, DeletionStatus, MemoryMutationResult, MemoryQuery, ProfileMemory, Vector } from './types.js';
-import { StorageProvider } from '../providers/StorageProvider.js';
-import { LocalStorageProvider } from '../providers/LocalStorageProvider.js';
-import { MemoryMonitor, MemoryAlert } from './MemoryMonitor.js';
-import { HierarchicalRetriever, HierarchicalRetrieverOptions } from './HierarchicalRetriever.js';
-import { buildNegationAwareQueryVector } from './NegationAwareRetrieval.js';
-import { SummarizationEngine } from '../summarization/SummarizationEngine.js';
+import { randomUUID } from 'crypto';
 import type { JsonWebKey } from 'crypto';
-import {
-  GovernanceOperation,
-  GovernanceReceipt,
-  ReceiptAffectedRecord,
-  ReceiptSigner,
-  hashContent,
-  receiptHash,
-  verifyReceipt,
-  verifyReceiptChainWith,
-} from '../governance/GovernanceReceipts.js';
-import path from 'path';
 import os from 'os';
-import { defaultRetentionFields, deleteChunkMarker, deleteProfileMemoryMarker, deleteUserProfileMarker, isRetrievable, memoryMatchesQuery, redactChunk, redactProfileMemory, redactUserProfile, sanitizeChunkForExport, sanitizeUserProfileForExport, userProfileMatchesQuery } from '../utils/MemorySafety.js';
+import path from 'path';
+import { Bucket, BucketChangeEvent } from './Bucket.js';
+import { cloneChunk, clonePlain, definedProps } from './ChunkUtils.js';
+import { HierarchicalRetriever, HierarchicalRetrieverOptions } from './HierarchicalRetriever.js';
+import { DEFAULT_DECAY_RATE, DEFAULT_MEMORY_WEIGHT, recordAccess } from './MemoryLifecycle.js';
+import {
+  ManifestBucket,
+  ManifestChunk,
+  ManifestProvider,
+  ManifestStore,
+  MemoryManifest,
+  PendingErasure,
+} from './ManifestStore.js';
+import { MemoryAlert, MemoryMonitor, MemoryMonitorConfig } from './MemoryMonitor.js';
+import { buildNegationAwareQueryVector } from './NegationAwareRetrieval.js';
+import { ProfileMemoryInput, ProfileStore, profileContent } from './ProfileStore.js';
+import {
+  BucketConfig,
+  Chunk,
+  ChunkLocation,
+  DeletionStatus,
+  EmbeddingFunction,
+  HierarchicalSearchResponse,
+  MemoryFeedback,
+  MemoryMetadata,
+  MemoryMutationOptions,
+  MemoryMutationResult,
+  MemoryQuery,
+  Metadata,
+  ProfileMemory,
+  SearchResult,
+  StorageTier,
+  UserProfileMemory,
+  UserProfilePrivacySettings,
+  UserProfileSnippet,
+  Vector,
+} from './types.js';
+import { GovernanceLedger } from '../governance/GovernanceLedger.js';
+import { canonicalize, GovernanceReceipt, hashContent, ReceiptAffectedRecord } from '../governance/GovernanceReceipts.js';
+import { LocalStorageProvider } from '../providers/LocalStorageProvider.js';
+import { StorageProvider } from '../providers/StorageProvider.js';
+import { SummarizationEngine } from '../summarization/SummarizationEngine.js';
+import { ensurePrivateDir, pathExists } from '../utils/FileUtils.js';
+import { integrityVerifier } from '../utils/IntegrityVerifier.js';
+import {
+  assertExplicitQuery,
+  assertValidExpiry,
+  defaultRetentionFields,
+  deleteChunkMarker,
+  deleteProfileMemoryMarker,
+  deleteUserProfileMarker,
+  hasResidualContent,
+  isInferredTraceName,
+  isExpired,
+  isOnLegalHold,
+  isRetrievable,
+  isTombstone,
+  memoryMatchesQuery,
+  redactChunk,
+  redactProfileMemory,
+  redactUserProfile,
+  sanitizeChunkForExport,
+  sanitizeProfileMemoryForExport,
+  sanitizeUserProfileForExport,
+  tombstoneMetadata,
+  userProfileMatchesQuery,
+} from '../utils/MemorySafety.js';
 
-interface ManifestProvider {
-  id: string;
-  name: string;
-  tier: StorageTier;
-  type: 'local' | 'external';
-  basePath?: string;
-  maxSizeBytes?: number;
-}
+const LOCAL_PROVIDER_ID = 'local';
+const RESTORE_CONCURRENCY = 16;
+const ERASURE_RETRY_MS = 30_000;
 
-interface ManifestBucket {
-  config: BucketConfig;
-  chunkIds: string[];
-  subBuckets: ManifestBucket[];
-}
-
-interface ManifestChunk {
-  id: string;
-  bucketId?: string;
+/** Where a chunk's content is stored, and what is known about it without reading it. */
+interface ChunkRecord {
   location: ChunkLocation;
-  healthy: boolean;
+  /** The bucket the chunk belongs to, also while its content cannot be read. */
+  bucketId?: string;
+  /** Why the content could not be read, when that is so. */
   unhealthyReason?: string;
+  /** Scoping metadata for governance while the chunk is not loaded. */
+  metadata?: Metadata;
+  memory?: MemoryMetadata;
 }
 
-interface ManifestUserProfile {
-  profile: UserProfileMemory;
-  location?: ChunkLocation;
+export interface MemoryManagerOptions {
+  basePath?: string;
+  embeddingFunction?: EmbeddingFunction;
+  monitoringConfig?: Partial<MemoryMonitorConfig>;
 }
 
-interface MemoryManifest {
-  version: 1;
-  updatedAt: string;
-  providers: ManifestProvider[];
-  buckets: ManifestBucket[];
-  chunks: ManifestChunk[];
-  /** Manually-authored, safety-governed key/value profile facts. */
-  profileMemories?: ProfileMemory[];
-  /** Auto-extracted structured user profiles, with their provider location. */
-  userProfiles?: ManifestUserProfile[];
-  /** Append-only chain of signed governance receipts. */
-  governanceReceipts?: GovernanceReceipt[];
+/** Metadata a caller may give for a new chunk; the rest is filled in. */
+export type ChunkMetadataInput = Partial<Metadata>;
+
+export interface MemorySet {
+  chunks: Chunk[];
+  profileMemories: ProfileMemory[];
+  userProfiles: UserProfileMemory[];
 }
+
+export type SearchMemoryOptions = HierarchicalRetrieverOptions & {
+  mode?: 'flat' | 'hierarchical';
+  k?: number;
+  /** Leave out results scoring below this. */
+  minScore?: number;
+  /** Rank "notes without X" away from X. On by default for text queries. */
+  negationAware?: boolean;
+};
 
 /**
- * The MemoryManager is the main entry point for the InfiniteContext system.
- * It manages buckets, storage providers, and handles routing of data between them.
+ * Owns a memory store: its buckets, storage providers, profiles and governance
+ * ledger, and the persistence that ties them together.
+ *
+ * Mutations apply in memory at once and are written in the background, in
+ * order; `flush()` resolves when everything so far is on disk. Erasures are
+ * recorded in the manifest before stored content is overwritten, so one that is
+ * interrupted (crash, offline provider) is completed later and its original
+ * content is never loaded again.
+ *
+ * Until `initialize()` is called the manager works purely in memory.
  */
 export class MemoryManager {
-  private rootBuckets: Map<string, Bucket> = new Map();
-  private storageProviders: Map<string, StorageProvider> = new Map();
-  private chunkLocations: Map<string, ChunkLocation> = new Map();
-  private unhealthyChunkLocations: Map<string, { location: ChunkLocation; reason: string }> = new Map();
-  private profileMemories: Map<string, UserProfileMemory> = new Map();
-  private profileLocations: Map<string, ChunkLocation> = new Map();
-  private profilePrivacy: UserProfilePrivacySettings = {
-    enabled: true,
-    disabledFields: [],
-    disabledFieldKeys: [],
-  };
-  // Safety-controlled key/value profile memories (retention, redaction, deletion).
-  private safetyProfileMemories: Map<string, ProfileMemory> = new Map();
-  private embeddingFunction?: (text: string) => Promise<Vector>;
-  private basePath: string;
-  private manifestPath: string;
-  private memoryMonitor: MemoryMonitor;
-  private alertHandlers: Array<(alert: MemoryAlert) => void> = [];
-  private isInitializing = false;
-  private isShutdown = false;
-  private manifestSaveQueue: Promise<void> = Promise.resolve();
-  // Cached hierarchical index; rebuilt lazily only when the chunk set changes,
-  // so repeated queries don't pay an O(n) index rebuild each time.
-  private cachedRetriever?: HierarchicalRetriever;
-  private retrieverDirty = true;
+  private readonly basePath: string;
+  private readonly rootBuckets: Map<string, Bucket> = new Map();
+  /** Every bucket at any depth, by ID. */
+  private readonly buckets: Map<string, Bucket> = new Map();
+  /** The bucket that directly holds each loaded chunk. An ID is held only once. */
+  private readonly owners: Map<string, Bucket> = new Map();
+  private readonly storageProviders: Map<string, StorageProvider> = new Map();
+  /** Providers this manager connected, and therefore disconnects. */
+  private readonly ownedConnections = new Set<StorageProvider>();
+  private readonly records: Map<string, ChunkRecord> = new Map();
+  private readonly pendingErasures: Map<string, PendingErasure> = new Map();
+  /** Ids of live chunks whose stored copy is out of date. */
+  private readonly staleBlobs = new Set<string>();
+  private readonly profiles = new ProfileStore();
+  private readonly ledger: GovernanceLedger;
+  private readonly manifest: ManifestStore;
+  private readonly memoryMonitor: MemoryMonitor;
+  private readonly alertHandlers: Array<(alert: MemoryAlert) => void> = [];
   // Client-free extractive summarizer for chunk-level summaries.
-  private summarizer = new SummarizationEngine();
-  // Ed25519 keyring (kid -> signer) + the active signing kid, plus the
-  // append-only chain of signed governance receipts. Retired keys are retained
-  // so receipts signed before a rotation still verify.
-  private signers: Map<string, ReceiptSigner> = new Map();
-  private activeKid?: string;
-  private governanceReceipts: GovernanceReceipt[] = [];
+  private readonly summarizer = new SummarizationEngine();
+  private readonly embeddingFunction?: EmbeddingFunction;
+
+  private state: 'new' | 'opening' | 'open' | 'closed' = 'new';
+  private closing?: Promise<void>;
+  private readonly chunkLocks: Map<string, Promise<unknown>> = new Map();
+  private restoring: Promise<void> = Promise.resolve();
+  private settling: Promise<void> = Promise.resolve();
+  private settleQueued = false;
+  private retryTimer?: NodeJS.Timeout;
+
+  // Cached index over all live chunks, updated incrementally where possible.
+  private retriever?: HierarchicalRetriever;
+
+  constructor(options: MemoryManagerOptions = {}) {
+    this.basePath = options.basePath || path.join(os.homedir(), '.infinite-context');
+    this.embeddingFunction = options.embeddingFunction;
+    this.ledger = new GovernanceLedger(path.join(this.basePath, 'governance'));
+    this.manifest = new ManifestStore(this.basePath, () => this.createManifest());
+    this.memoryMonitor = new MemoryMonitor(
+      { ...options.monitoringConfig, alertCallback: alert => this.handleMemoryAlert(alert) },
+      { buckets: () => this.rootBuckets, providers: () => this.storageProviders }
+    );
+  }
+
+  // --- Lifecycle -----------------------------------------------------------
 
   /**
-   * Create a new MemoryManager
+   * Open the store: load the manifest and restore every chunk that can be read.
+   * Buckets, profiles and providers added beforehand are kept.
    *
-   * @param options - Configuration options
+   * Rejects, leaving the files untouched, if the manifest is damaged or local
+   * storage is unavailable.
    */
-  constructor(options: {
-    basePath?: string;
-    embeddingFunction?: (text: string) => Promise<Vector>;
-    monitoringConfig?: Partial<{
-      bucketSizeThresholdMB: number;
-      providerCapacityThresholdPercent: number;
-      domainGrowthThresholdPercent: number;
-      monitoringIntervalMs: number;
-    }>;
-  } = {}) {
-    this.basePath = options.basePath || path.join(os.homedir(), '.infinite-context');
-    this.manifestPath = path.join(this.basePath, 'manifest.json');
-    this.embeddingFunction = options.embeddingFunction;
+  public async initialize(options: { localStoragePath?: string } = {}): Promise<void> {
+    if (this.state !== 'new') {
+      throw new Error('MemoryManager is already initialized');
+    }
+    this.state = 'opening';
 
-    // Initialize memory monitor
-    this.memoryMonitor = new MemoryMonitor({
-      ...options.monitoringConfig,
-      alertCallback: (alert) => this.handleMemoryAlert(alert)
+    try {
+      await ensurePrivateDir(this.basePath);
+      const manifest = await this.manifest.load();
+      await this.ledger.initialize();
+
+      for (const provider of this.storageProviders.values()) {
+        await this.connectProvider(provider);
+      }
+      await this.connectLocalProviders(manifest?.providers ?? [], options.localStoragePath);
+
+      const hadUnsavedState = this.rootBuckets.size > 0 || this.profiles.facts.size > 0 || this.profiles.profiles.size > 0;
+      if (manifest) {
+        await this.restoreManifest(manifest);
+      }
+      this.state = 'open';
+
+      if (!manifest || hadUnsavedState || this.pendingErasures.size > 0) {
+        this.manifest.markChanged();
+        await this.manifest.save();
+      }
+      if (this.pendingErasures.size > 0) {
+        this.scheduleSettle();
+      }
+    } catch (error) {
+      this.state = 'new';
+      await this.disconnectOwnedProviders();
+      throw error;
+    }
+  }
+
+  /**
+   * Resolve once every change so far is on disk. Rejects if something is not:
+   * in particular if an erased memory's original content could not be
+   * overwritten yet. Such erasures stay recorded and are retried.
+   */
+  public async flush(): Promise<void> {
+    if (this.state !== 'open') return;
+    await this.restoring;
+    await this.settle();
+  }
+
+  /**
+   * Flush, stop monitoring and release storage. Later mutations are refused.
+   * Rejects like {@link flush} when a change could not be written.
+   */
+  public shutdown(): Promise<void> {
+    this.closing ??= this.close();
+    return this.closing;
+  }
+
+  private async close(): Promise<void> {
+    this.memoryMonitor.stopMonitoring();
+    clearTimeout(this.retryTimer);
+    const wasOpen = this.state === 'open';
+    this.state = 'closed';
+    if (!wasOpen) return;
+
+    try {
+      await this.restoring;
+      await Promise.allSettled(this.chunkLocks.values());
+      await this.settle();
+    } finally {
+      await this.disconnectOwnedProviders();
+    }
+  }
+
+  /** Mutations need an instance that is not closed; storage needs one that is open. */
+  private requireUsable(): void {
+    if (this.state === 'closed') {
+      throw new Error('MemoryManager has been shut down');
+    }
+  }
+
+  private requireOpen(): void {
+    this.requireUsable();
+    if (this.state !== 'open') {
+      throw new Error('MemoryManager is not initialized; call initialize() before storing chunks');
+    }
+  }
+
+  // --- Background persistence ----------------------------------------------
+
+  /** Note a change and write it in the background. */
+  private changed(): void {
+    if (this.state !== 'open') return;
+    this.manifest.markChanged();
+    this.scheduleSettle();
+  }
+
+  private scheduleSettle(): void {
+    if (this.settleQueued || this.state !== 'open') return;
+    this.settleQueued = true;
+    this.settle().catch(error => {
+      console.warn(`Failed to persist memory changes: ${messageOf(error)}`);
+      if (this.pendingErasures.size > 0 && this.state === 'open') {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = setTimeout(() => this.scheduleSettle(), ERASURE_RETRY_MS);
+        this.retryTimer.unref();
+      }
     });
   }
 
-  /**
-   * Initialize the memory manager
-   *
-   * @param options - Initialization options
-   */
-  public async initialize(options: {
-    localStoragePath?: string;
-  } = {}): Promise<void> {
-    this.isInitializing = true;
+  /** Write all outstanding changes. Runs are serialized. */
+  private settle(): Promise<void> {
+    const run = this.settling.then(() => this.settleOnce());
+    this.settling = run.catch(() => {});
+    return run;
+  }
 
+  private async settleOnce(): Promise<void> {
+    this.settleQueued = false;
+    const errors: string[] = [];
+
+    // Record the intent to erase first: from here on a restart finishes the job.
     try {
-      await fs.mkdir(this.basePath, { recursive: true });
-
-      // Set up default storage provider (local filesystem)
-      const localStoragePath = options.localStoragePath || path.join(this.basePath, 'storage');
-      const localProvider = new LocalStorageProvider(localStoragePath, {
-        id: 'local',
-        name: 'Local Storage',
-      });
-      await localProvider.connect();
-      this.addStorageProvider(localProvider);
-
-      await this.loadOrCreateKeyring();
-      await this.loadManifest();
-    } finally {
-      this.isInitializing = false;
+      await this.manifest.save();
+    } catch (error) {
+      errors.push(messageOf(error));
     }
 
-    await this.saveManifest();
+    // Finishing one erasure can add another (the old copy of a moved blob).
+    const attempted = new Set<PendingErasure>();
+    let batch: Array<[string, PendingErasure]>;
+    while ((batch = Array.from(this.pendingErasures).filter(([, entry]) => !attempted.has(entry))).length > 0) {
+      await forEachLimit(batch, async ([key, entry]) => {
+        attempted.add(entry);
+        try {
+          await this.applyErasure(entry);
+          if (this.pendingErasures.get(key) === entry) this.pendingErasures.delete(key);
+          this.manifest.markChanged();
+        } catch (error) {
+          errors.push(`erasure of ${key} is still pending: ${messageOf(error)}`);
+        }
+      });
+    }
+
+    await forEachLimit(Array.from(this.staleBlobs), async chunkId => {
+      this.staleBlobs.delete(chunkId);
+      try {
+        await this.withChunkLock(chunkId, () => this.rewriteBlob(chunkId));
+      } catch (error) {
+        this.staleBlobs.add(chunkId);
+        errors.push(`chunk ${chunkId} could not be updated: ${messageOf(error)}`);
+      }
+    });
+
+    if (this.manifest.dirty && errors.length === 0) {
+      await this.manifest.save();
+    } else if (this.manifest.dirty) {
+      await this.manifest.save().catch(error => errors.push(messageOf(error)));
+    }
+
+    if (errors.length > 0) {
+      const unique = Array.from(new Set(errors));
+      const more = unique.length > 3 ? ` (and ${unique.length - 3} more)` : '';
+      throw new Error(`Memory changes are not fully saved: ${unique.slice(0, 3).join('; ')}${more}`);
+    }
+  }
+
+  /** Run a task on one chunk's storage after any other task on the same chunk. */
+  private withChunkLock<T>(chunkId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.chunkLocks.get(chunkId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    this.chunkLocks.set(chunkId, run);
+    const release = () => {
+      if (this.chunkLocks.get(chunkId) === run) this.chunkLocks.delete(chunkId);
+    };
+    run.then(release, release);
+    return run;
+  }
+
+  private async applyErasure(entry: PendingErasure): Promise<void> {
+    if (entry.kind === 'remove') {
+      await deleteBlob(await this.connectedProvider(entry.location.providerId), entry.location);
+      return;
+    }
+
+    await this.withChunkLock(entry.chunkId, async () => {
+      const record = this.records.get(entry.chunkId);
+      if (!record) return;
+      const tombstone = cloneChunk(entry.tombstone);
+      tombstone.metadata.hash = integrityVerifier.calculateChunkHash(tombstone);
+      record.location = await this.replaceBlob(record.location, tombstone);
+      if (this.discardIfForgotten(entry.chunkId, record)) return;
+      delete record.unhealthyReason;
+      record.metadata = tombstoneMetadata(tombstone.metadata);
+
+      const live = this.liveChunk(entry.chunkId);
+      if (live) {
+        live.metadata.hash = tombstone.metadata.hash;
+      } else if (record.bucketId) {
+        this.buckets.get(record.bucketId)?.addChunk(tombstone);
+      }
+    });
+  }
+
+  private async rewriteBlob(chunkId: string): Promise<void> {
+    const record = this.records.get(chunkId);
+    const live = this.liveChunk(chunkId);
+    if (!record || !live || isTombstone(live)) return;
+    live.metadata.hash = integrityVerifier.calculateChunkHash(live);
+    record.location = await this.replaceBlob(record.location, live);
+    this.discardIfForgotten(chunkId, record);
+    this.manifest.markChanged();
+  }
+
+  /** Erase a blob that was written while its chunk was being removed. */
+  private discardIfForgotten(chunkId: string, record: ChunkRecord): boolean {
+    if (this.records.get(chunkId) === record) return false;
+    this.queueBlobRemoval(record.location);
+    this.changed();
+    return true;
   }
 
   /**
-   * Add a storage provider
+   * Replace the content stored at a location, in place where the provider can
+   * and, for an erasure, does not retain what it replaces. Otherwise the old
+   * copy is queued for removal once the new one is written.
+   */
+  private async replaceBlob(location: ChunkLocation, chunk: Chunk): Promise<ChunkLocation> {
+    const provider = await this.connectedProvider(location.providerId);
+    const data = serializeChunk(chunk);
+    if (provider.update && !(isTombstone(chunk) && provider.retainsPreviousVersions)) {
+      try {
+        return await provider.update(location, data, blobMetadata(chunk));
+      } catch (error) {
+        // If the original is gone there is nothing to overwrite: write anew.
+        if (await provider.exists(location)) throw error;
+      }
+    }
+    const replacement = await provider.store(data, blobMetadata(chunk));
+    if (!sameLocation(replacement, location)) this.queueBlobRemoval(location);
+    return replacement;
+  }
+
+  private queueBlobRemoval(location: ChunkLocation): void {
+    this.pendingErasures.set(`${location.providerId}/${location.key}`, { kind: 'remove', location });
+  }
+
+  private queueOverwrite(tombstone: Chunk): void {
+    this.staleBlobs.delete(tombstone.id);
+    this.pendingErasures.set(tombstone.id, { kind: 'overwrite', chunkId: tombstone.id, tombstone: cloneChunk(tombstone) });
+  }
+
+  // --- Storage providers ---------------------------------------------------
+
+  /**
+   * Add a storage provider. Before `initialize()` it is connected as part of
+   * opening the store; afterwards the chunks it holds are restored in the
+   * background (use {@link attachStorageProvider} to await that).
    *
-   * @param provider - The storage provider to add
-   * @returns True if the provider was added, false if a provider with the same ID already exists
+   * @returns False if a provider with the same ID already exists
    */
   public addStorageProvider(provider: StorageProvider): boolean {
+    this.requireUsable();
     const id = provider.getId();
-
     if (this.storageProviders.has(id)) {
       return false;
     }
 
     this.storageProviders.set(id, provider);
-    this.persistManifestInBackground();
+    if (this.state === 'open') {
+      const restored = this.restoring.then(() => this.restoreFromProvider(id));
+      this.restoring = restored.catch(error => {
+        console.warn(`Failed to restore memories from storage provider ${id}: ${messageOf(error)}`);
+      });
+      this.changed();
+    }
     return true;
   }
 
   /**
-   * Get a storage provider by ID
-   *
-   * @param id - The provider ID
-   * @returns The storage provider, or undefined if not found
+   * Connect a storage provider, add it and restore the chunks it holds. Rejects
+   * if it cannot be connected.
    */
+  public async attachStorageProvider(provider: StorageProvider): Promise<void> {
+    this.requireUsable();
+    await this.connectProvider(provider);
+    if (!this.addStorageProvider(provider)) {
+      throw new Error(`A storage provider with ID ${provider.getId()} already exists`);
+    }
+    await this.restoring;
+  }
+
+  /** Get a storage provider by ID. */
   public getStorageProvider(id: string): StorageProvider | undefined {
     return this.storageProviders.get(id);
   }
 
   /**
-   * Remove a storage provider
+   * Stop using a storage provider. Its chunks stay known, searchable while they
+   * are loaded, and are restored when the provider is added again.
    *
-   * @param id - The provider ID
-   * @returns True if the provider was removed, false if not found
+   * @returns False if no such provider exists
    */
   public removeStorageProvider(id: string): boolean {
     const removed = this.storageProviders.delete(id);
     if (removed) {
-      for (const [chunkId, location] of this.chunkLocations.entries()) {
-        if (location.providerId === id) {
-          this.chunkLocations.delete(chunkId);
-          this.unhealthyChunkLocations.set(chunkId, {
-            location,
-            reason: `Storage provider ${id} was removed`
-          });
+      for (const record of this.records.values()) {
+        if (record.location.providerId === id) {
+          record.unhealthyReason = `Storage provider ${id} was removed`;
         }
       }
-      this.persistManifestInBackground();
+      this.changed();
     }
     return removed;
   }
 
-  /**
-   * Get all storage providers
-   *
-   * @returns A map of provider IDs to providers
-   */
+  /** Get all storage providers, by ID. */
   public getStorageProviders(): Map<string, StorageProvider> {
     return new Map(this.storageProviders);
   }
 
-  /**
-   * Create a new bucket
-   *
-   * @param config - The bucket configuration
-   * @returns The created bucket
-   */
-  public createBucket(config: Omit<BucketConfig, 'id'>): Bucket {
-    const fullConfig: BucketConfig = {
-      id: uuidv4(),
-      ...config
-    };
-    const bucket = new Bucket(fullConfig, undefined, (event) => this.onBucketChange(event));
-    this.rootBuckets.set(bucket.getId(), bucket);
-    this.persistManifestInBackground();
+  private async connectProvider(provider: StorageProvider): Promise<void> {
+    if (await provider.isConnected()) return;
+    if (!(await provider.connect())) {
+      const cause = provider.getLastError?.();
+      throw new Error(
+        `Storage provider "${provider.getName()}" could not be connected${cause ? `: ${cause.message}` : ''}`,
+        { cause }
+      );
+    }
+    this.ownedConnections.add(provider);
+  }
 
+  private async connectLocalProviders(recorded: ManifestProvider[], localStoragePath?: string): Promise<void> {
+    if (!this.storageProviders.has(LOCAL_PROVIDER_ID)) {
+      const previous = recorded.find(({ id, type }) => id === LOCAL_PROVIDER_ID && type === 'local');
+      const provider = new LocalStorageProvider(
+        localStoragePath ?? await this.locateLocalStorage(previous),
+        { id: LOCAL_PROVIDER_ID, name: 'Local Storage', maxSizeBytes: previous?.maxSizeBytes }
+      );
+      await this.connectProvider(provider);
+      this.storageProviders.set(LOCAL_PROVIDER_ID, provider);
+    }
+
+    for (const { id, name, type, basePath, maxSizeBytes } of recorded) {
+      if (type !== 'local' || !basePath || this.storageProviders.has(id)) continue;
+      const provider = new LocalStorageProvider(path.resolve(this.basePath, basePath), { id, name, maxSizeBytes });
+      try {
+        await this.connectProvider(provider);
+        this.storageProviders.set(id, provider);
+      } catch (error) {
+        console.warn(messageOf(error));
+      }
+    }
+  }
+
+  /** Reopen storage where it was, preferring the store's own folder if it was moved. */
+  private async locateLocalStorage(previous?: ManifestProvider): Promise<string> {
+    const standard = path.join(this.basePath, 'storage');
+    if (!previous?.basePath) return standard;
+    const recorded = path.resolve(this.basePath, previous.basePath);
+    if (path.isAbsolute(previous.basePath) && (await pathExists(standard) || !(await pathExists(recorded)))) {
+      return standard;
+    }
+    return recorded;
+  }
+
+  private async disconnectOwnedProviders(): Promise<void> {
+    const providers = Array.from(this.ownedConnections);
+    this.ownedConnections.clear();
+    await Promise.allSettled(providers.map(provider => provider.disconnect()));
+  }
+
+  private async connectedProvider(id: string): Promise<StorageProvider> {
+    const provider = this.storageProviders.get(id);
+    if (!provider) {
+      throw new Error(`Storage provider not found for ID: ${id}`);
+    }
+    if (!(await provider.isConnected())) {
+      throw new Error(`Storage provider ${id} is not connected`);
+    }
+    return provider;
+  }
+
+  // --- Buckets -------------------------------------------------------------
+
+  /** Create a new root bucket. */
+  public createBucket(config: Omit<BucketConfig, 'id'>): Bucket {
+    this.requireUsable();
+    const bucket = new Bucket({ ...config, id: randomUUID() }, undefined, this.onBucketChange);
+    this.rootBuckets.set(bucket.getId(), bucket);
+    this.buckets.set(bucket.getId(), bucket);
+    this.changed();
     return bucket;
   }
 
-  /**
-   * Get a bucket by ID
-   *
-   * @param id - The bucket ID
-   * @returns The bucket, or undefined if not found
-   */
+  /** Get a bucket by ID, at any depth. */
   public getBucket(id: string): Bucket | undefined {
-    return this.rootBuckets.get(id);
+    return this.buckets.get(id);
   }
 
-  /**
-   * Remove a bucket
-   *
-   * @param id - The bucket ID
-   * @returns True if the bucket was removed, false if not found
-   */
-  public removeBucket(id: string): boolean {
-    const bucket = this.rootBuckets.get(id);
-    const removed = this.rootBuckets.delete(id);
-
-    if (removed && bucket) {
-      for (const chunk of bucket.getAllChunks(true)) {
-        this.chunkLocations.delete(chunk.id);
-        this.unhealthyChunkLocations.delete(chunk.id);
-      }
-      this.persistManifestInBackground();
-    }
-
-    return removed;
-  }
-
-  /**
-   * Get all root buckets
-   *
-   * @returns A map of bucket IDs to buckets
-   */
+  /** Get all root buckets, by ID. */
   public getBuckets(): Map<string, Bucket> {
     return new Map(this.rootBuckets);
   }
 
-
   /**
-   * Store a user profile memory separately from normal chunks.
+   * Remove a bucket at any depth, with its sub-buckets and all stored content.
+   * Nothing is kept but a governance receipt. Throws if it holds memories on
+   * legal hold.
    *
-   * Profile memories are not added to bucket vector stores; they are persisted
-   * with profile-specific metadata and linked back to source episodes/traces.
+   * @returns False if no such bucket exists
    */
-  public async storeUserProfileMemory(
-    profile: UserProfileMemory,
-    preferredTier: StorageTier = StorageTier.LOCAL
-  ): Promise<ChunkLocation | undefined> {
-    if (!this.profilePrivacy.enabled) {
-      return undefined;
+  public removeBucket(id: string): boolean {
+    this.requireUsable();
+    const bucket = this.buckets.get(id);
+    if (!bucket) return false;
+
+    const bucketIds = bucket.selfAndDescendants().map(removed => removed.getId());
+    bucket.assertNoLegalHold();
+    if (this.unloadedRecords().some(([, record]) => bucketIds.includes(record.bucketId ?? '') && isOnHold(record))) {
+      throw new Error(`Bucket "${bucket.getName()}" contains memories on legal hold and cannot be removed`);
     }
-
-    const filteredProfile = this.applyProfilePrivacy(profile);
-    if (this.countProfileFields(filteredProfile) === 0) {
-      return undefined;
+    if (!this.rootBuckets.delete(id)) {
+      return !!this.buckets.get(bucket.getParentId() ?? '')?.removeSubBucket(id);
     }
+    bucket.setChangeListener(undefined);
+    this.onBucketChange({ type: 'remove', chunks: bucket.liveChunks(), bucketIds });
+    return true;
+  }
 
-    this.profileMemories.set(filteredProfile.id, filteredProfile);
-    this.persistManifestInBackground();
+  private liveChunk(chunkId: string): Chunk | undefined {
+    return this.owners.get(chunkId)?.liveChunk(chunkId);
+  }
 
-    const providers = Array.from(this.storageProviders.values())
-      .sort((a, b) => {
-        if (a.getTier() === preferredTier && b.getTier() !== preferredTier) {
-          return -1;
+  /** Records of chunks whose content is not in memory. */
+  private unloadedRecords(): Array<[string, ChunkRecord]> {
+    return Array.from(this.records).filter(([id]) => !this.owners.has(id));
+  }
+
+  /** Find a chunk (tombstones included) and the bucket that directly holds it. */
+  public findChunk(chunkId: string): { bucket: Bucket; chunk: Chunk } | undefined {
+    const bucket = this.owners.get(chunkId);
+    return bucket && { bucket, chunk: cloneChunk(bucket.liveChunk(chunkId)!) };
+  }
+
+  /** Get every chunk held by any bucket, except deleted ones. */
+  public getAllChunks(): Chunk[] {
+    return Array.from(this.rootBuckets.values()).flatMap(bucket => bucket.getAllChunks(true));
+  }
+
+  /** Called by every bucket: keeps the retriever and stored content in step with it. */
+  private readonly onBucketChange = (event: BucketChangeEvent): void => {
+    switch (event.type) {
+      case 'add':
+        this.chunksAdded(event.chunks);
+        break;
+      case 'update':
+        this.updateRetriever(retriever => retriever.addChunk(event.chunk));
+        if (this.records.has(event.chunk.id)) {
+          if (isTombstone(event.chunk)) {
+            this.queueOverwrite(event.chunk);
+          } else {
+            this.staleBlobs.add(event.chunk.id);
+          }
         }
-        if (a.getTier() !== preferredTier && b.getTier() === preferredTier) {
-          return 1;
+        break;
+      case 'remove':
+        this.updateRetriever(retriever => event.chunks.every(({ id }) => retriever.removeChunk(id)));
+        event.bucketIds?.forEach(id => this.buckets.delete(id));
+        for (const { id, metadata } of event.chunks) {
+          if (this.owners.get(id)?.getId() === metadata.bucketId) this.owners.delete(id);
         }
-        return a.getTier() - b.getTier();
-      });
-
-    const serializedProfile = Buffer.from(JSON.stringify(filteredProfile));
-    for (const provider of providers) {
-      if (!(await provider.isConnected())) {
-        continue;
-      }
-
-      const quota = await provider.getQuota();
-      if (quota.available < serializedProfile.length) {
-        continue;
-      }
-
-      const location = await provider.store(serializedProfile, {
-        type: 'user-profile-memory',
-        id: filteredProfile.id,
-        userId: filteredProfile.userId,
-        sourceEpisodeIds: filteredProfile.sourceEpisodeIds,
-        traceIds: filteredProfile.traceIds,
-        updatedAt: filteredProfile.updatedAt,
-      });
-      this.profileLocations.set(filteredProfile.id, location);
-      this.persistManifestInBackground();
-      return location;
+        if (!event.keepStored) this.forgetChunks(event.chunks, event.bucketIds ?? []);
+        break;
+      case 'structure':
+        for (const bucket of event.added) {
+          this.buckets.set(bucket.getId(), bucket);
+          this.rootBuckets.delete(bucket.getId());
+          this.chunksAdded(bucket.liveChunks(false));
+        }
+        break;
+      case 'feedback':
+        break;
     }
+    this.changed();
+  };
 
-    return undefined;
+  private chunksAdded(chunks: Chunk[]): void {
+    for (const chunk of chunks) {
+      const bucket = this.buckets.get(chunk.metadata.bucketId!);
+      const previous = this.owners.get(chunk.id);
+      if (!bucket || previous === bucket) continue;
+      previous?.detachChunk(chunk.id, false);
+      this.owners.set(chunk.id, bucket);
+      const record = this.records.get(chunk.id);
+      if (record) record.bucketId = bucket.getId();
+    }
+    this.updateRetriever(retriever => chunks.every(chunk => retriever.addChunk(chunk)));
+  }
+
+  /** Apply a change to the cached index, dropping it if it asks for a rebuild. */
+  private updateRetriever(apply: (retriever: HierarchicalRetriever) => boolean): void {
+    if (this.retriever && !apply(this.retriever)) {
+      this.retriever = undefined;
+    }
   }
 
   /**
-   * Inspect stored profile memories after applying current privacy settings.
+   * Erase removed chunks from storage, including any that could not be loaded.
+   * Those found to be on legal hold stay stored, to be listed and dealt with.
    */
+  private forgetChunks(chunks: Chunk[], bucketIds: string[]): void {
+    const affected: ReceiptAffectedRecord[] = chunks
+      .filter(chunk => !isTombstone(chunk))
+      .map(chunk => ({ id: chunk.id, type: 'chunk', beforeHash: this.ledger.fingerprint(chunk.content) }));
+
+    const ids = new Set(chunks.map(chunk => chunk.id));
+    const removedBuckets = new Set(bucketIds);
+    for (const [id, record] of removedBuckets.size > 0 ? this.unloadedRecords() : []) {
+      if (ids.has(id) || !removedBuckets.has(record.bucketId ?? '') || isOnHold(record)) continue;
+      ids.add(id);
+      if (!isErasedRecord(record)) affected.push({ id, type: 'chunk', beforeHash: 'unavailable' });
+    }
+    for (const id of ids) {
+      const record = this.records.get(id);
+      if (record) this.queueBlobRemoval(record.location);
+      this.records.delete(id);
+      this.staleBlobs.delete(id);
+      this.pendingErasures.delete(id);
+    }
+
+    if (affected.length > 0) {
+      this.ledger.append({
+        operation: 'delete', reason: 'removed', matched: affected.length, changed: affected.length, affected,
+      });
+    }
+  }
+
+  // --- Profiles ------------------------------------------------------------
+
+  /**
+   * Keep an extracted user profile, separately from chunks. Fields disabled by
+   * the privacy settings are dropped first.
+   *
+   * @returns The stored profile, or undefined if privacy settings left nothing to store
+   */
+  public async storeUserProfileMemory(profile: UserProfileMemory): Promise<UserProfileMemory | undefined> {
+    this.requireUsable();
+    const stored = this.profiles.addProfile(profile);
+    if (stored) await this.save();
+    return stored;
+  }
+
+  /** Get stored user profiles, after applying current privacy settings. */
   public getUserProfileMemories(userId?: string): UserProfileMemory[] {
-    return Array.from(this.profileMemories.values())
-      .filter(profile => !userId || profile.userId === userId)
-      .filter(profile => profile.deletionStatus !== DeletionStatus.DELETED)
-      .map(profile => this.applyProfilePrivacy(profile));
+    return this.profiles.getProfiles(userId);
   }
 
   /**
-   * Delete one profile memory or all profile memories for a user.
+   * Remove one profile, or every profile of a user, leaving only a governance
+   * receipt. (`deleteMemories` keeps a tombstone instead.)
    */
-  public async deleteUserProfileMemory(options: { profileId?: string; userId?: string } = {}): Promise<number> {
-    const profiles = Array.from(this.profileMemories.values())
-      .filter(profile => (!options.profileId || profile.id === options.profileId) &&
-        (!options.userId || profile.userId === options.userId));
-
-    let deleted = 0;
-    for (const profile of profiles) {
-      const location = this.profileLocations.get(profile.id);
-      if (location) {
-        const provider = this.storageProviders.get(location.providerId);
-        await provider?.delete(location);
-        this.profileLocations.delete(profile.id);
-      }
-      if (this.profileMemories.delete(profile.id)) {
-        deleted += 1;
-      }
+  public async deleteUserProfileMemory(options: { profileId?: string; userId?: string }): Promise<number> {
+    this.requireUsable();
+    if (!options?.profileId && !options?.userId) {
+      throw new Error('deleteUserProfileMemory requires a profileId or a userId');
+    }
+    for (const key of ['profileId', 'userId'] as const) {
+      if (key in options && !options[key]) throw new Error(`"${key}" is empty; omit it to leave it unconstrained`);
     }
 
-    if (deleted > 0) {
-      this.persistManifestInBackground();
-    }
+    const removed = Array.from(this.profiles.profiles.values()).filter(profile =>
+      (!options.profileId || profile.id === options.profileId) && (!options.userId || profile.userId === options.userId));
+    if (removed.length === 0) return 0;
 
-    return deleted;
+    const affected = removed.map((profile): ReceiptAffectedRecord => {
+      this.profiles.profiles.delete(profile.id);
+      return { id: profile.id, type: 'user-profile', beforeHash: this.ledger.fingerprint(contentOf(profileContent(profile))) };
+    });
+    this.ledger.append({
+      operation: 'delete', reason: 'removed', matched: removed.length, changed: removed.length, affected,
+    });
+    await this.save();
+    return removed.length;
   }
 
-  public setProfilePrivacy(settings: Partial<UserProfilePrivacySettings>): UserProfilePrivacySettings {
-    this.profilePrivacy = {
-      ...this.profilePrivacy,
-      ...settings,
-      disabledFields: settings.disabledFields || this.profilePrivacy.disabledFields,
-      disabledFieldKeys: settings.disabledFieldKeys || this.profilePrivacy.disabledFieldKeys,
-    };
+  /** Create or update a key/value profile fact with retention metadata. */
+  public upsertProfileMemory(memory: ProfileMemoryInput): ProfileMemory {
+    this.requireUsable();
+    const stored = this.profiles.upsertFact(memory);
+    this.changed();
+    return stored;
+  }
 
-    return this.getProfilePrivacy();
+  /** Change profile privacy settings. They are remembered across restarts. */
+  public setProfilePrivacy(settings: Partial<UserProfilePrivacySettings>): UserProfilePrivacySettings {
+    this.requireUsable();
+    const privacy = this.profiles.setPrivacy(settings);
+    this.changed();
+    return privacy;
   }
 
   public getProfilePrivacy(): UserProfilePrivacySettings {
-    return {
-      enabled: this.profilePrivacy.enabled,
-      disabledFields: [...this.profilePrivacy.disabledFields],
-      disabledFieldKeys: [...this.profilePrivacy.disabledFieldKeys],
-    };
+    return this.profiles.getPrivacy();
   }
 
+  /** The profile facts most relevant to a query; none when nothing matches. */
   public getRelevantProfileSnippets(query: string, options: {
     userId?: string;
     maxSnippets?: number;
     minConfidence?: number;
   } = {}): UserProfileSnippet[] {
-    if (!this.profilePrivacy.enabled) {
-      return [];
-    }
-
-    const queryTerms = new Set(query.toLowerCase().split(/\W+/).filter(term => term.length > 2));
-    const maxSnippets = options.maxSnippets || 5;
-    const minConfidence = options.minConfidence ?? 0.5;
-
-    const snippets = this.getUserProfileMemories(options.userId)
-      .flatMap(profile => this.flattenProfileFields(profile).map(field => ({ profile, field })))
-      .filter(({ field }) => field.confidence >= minConfidence)
-      .map(({ profile, field }) => ({
-        snippet: {
-          profileId: profile.id,
-          category: field.category,
-          key: field.key,
-          value: field.value,
-          confidence: field.confidence,
-          sourceEpisodeIds: field.sourceEpisodeIds,
-          traceIds: field.traceIds,
-          updatedAt: field.updatedAt,
-        } as UserProfileSnippet,
-        score: this.scoreProfileField(field, queryTerms),
-      }))
-      .filter(({ score }) => score > 0 || queryTerms.size === 0);
-
-    snippets.sort((a, b) => b.score - a.score || b.snippet.confidence - a.snippet.confidence);
-    return snippets.slice(0, maxSnippets).map(({ snippet }) => snippet);
-  }
-
-  private flattenProfileFields(profile: UserProfileMemory): UserProfileMemoryField[] {
-    return [
-      ...profile.preferences,
-      ...profile.interests,
-      ...profile.emotionalState,
-      ...profile.behavioralPatterns,
-    ];
-  }
-
-  private countProfileFields(profile: UserProfileMemory): number {
-    return this.flattenProfileFields(profile).length;
-  }
-
-  private applyProfilePrivacy(profile: UserProfileMemory): UserProfileMemory {
-    const filterFields = (fields: UserProfileMemoryField[], category: UserProfileMemoryFieldCategory): UserProfileMemoryField[] => {
-      if (this.profilePrivacy.disabledFields.includes(category)) {
-        return [];
-      }
-      return fields.filter(field => {
-        const fieldKey = `${category}.${field.key}`;
-        return !this.profilePrivacy.disabledFieldKeys.includes(field.key) &&
-          !this.profilePrivacy.disabledFieldKeys.includes(fieldKey);
-      });
-    };
-
-    const filteredProfile: UserProfileMemory = {
-      ...profile,
-      preferences: filterFields(profile.preferences, 'preferences'),
-      interests: filterFields(profile.interests, 'interests'),
-      emotionalState: filterFields(profile.emotionalState, 'emotionalState'),
-      behavioralPatterns: filterFields(profile.behavioralPatterns, 'behavioralPatterns'),
-    };
-
-    const fields = this.flattenProfileFields(filteredProfile);
-    filteredProfile.confidence = fields.length === 0
-      ? 0
-      : fields.reduce((sum, field) => sum + field.confidence, 0) / fields.length;
-
-    return filteredProfile;
-  }
-
-  private scoreProfileField(field: UserProfileMemoryField, queryTerms: Set<string>): number {
-    if (queryTerms.size === 0) {
-      return field.confidence;
-    }
-
-    const searchable = `${field.category} ${field.key} ${field.value}`.toLowerCase();
-    let matches = 0;
-    for (const term of queryTerms) {
-      if (searchable.includes(term)) {
-        matches += 1;
-      }
-    }
-
-    return matches / queryTerms.size + field.confidence * 0.1;
+    return this.profiles.getSnippets(query, options);
   }
 
   /**
-   * Get every chunk currently indexed by all root buckets.
+   * Write the manifest now. Unlike {@link flush} this does not wait for stored
+   * content to be overwritten; it does record which erasures are still due.
    */
-  public getAllChunks(): Chunk[] {
-    return Array.from(this.rootBuckets.values()).flatMap(bucket => bucket.getAllChunks(true));
+  public async save(): Promise<void> {
+    if (this.state !== 'open') return;
+    this.manifest.markChanged();
+    await this.manifest.save();
   }
 
-  /**
-   * Callback handed to every bucket: schedules a manifest write and keeps the
-   * cached retriever in sync. Plain appends are applied incrementally (no O(n)
-   * rebuild) when possible; everything else marks the retriever for rebuild.
-   */
-  private onBucketChange(event: BucketChangeEvent): void {
-    if (event.type === 'add' && this.cachedRetriever && !this.retrieverDirty) {
-      for (const chunk of event.chunks) {
-        if (!this.cachedRetriever.addChunk(chunk)) {
-          // The retriever couldn't absorb this append (e.g. an index threshold
-          // was crossed); fall back to a full rebuild on the next query.
-          this.retrieverDirty = true;
-          break;
-        }
-      }
-    } else {
-      this.retrieverDirty = true;
-    }
-    this.persistManifestInBackground();
-  }
+  // --- Search --------------------------------------------------------------
 
-  /**
-   * Return the cached hierarchical retriever, rebuilding it only when the chunk
-   * set has changed since the last build.
-   */
-  private getRetriever(): HierarchicalRetriever {
-    if (this.retrieverDirty || !this.cachedRetriever) {
-      // Only index live, scorable chunks: deleted/expired/redacted memories (the
-      // latter carry an empty embedding) must not be ranked or surfaced, and an
-      // empty embedding would otherwise corrupt the hierarchy aggregates.
-      const indexable = this.getAllChunks().filter(chunk => isRetrievable(chunk) && chunk.embedding.length > 0);
-      this.cachedRetriever = new HierarchicalRetriever(indexable);
-      this.retrieverDirty = false;
-    }
-    return this.cachedRetriever;
-  }
-
-  /**
-   * Search indexed memory with either legacy flat search or hierarchical routed retrieval.
-   */
-  public async searchMemory(
-    query: string | Vector,
-    options: (HierarchicalRetrieverOptions & { mode?: 'flat' | 'hierarchical'; k?: number; negationAware?: boolean }) = {}
-  ): Promise<HierarchicalSearchResponse> {
-    if (!this.embeddingFunction && typeof query === 'string') {
+  /** Embed text, rejecting unusable vectors. */
+  public async embed(text: string): Promise<Vector> {
+    if (!this.embeddingFunction) {
       throw new Error('No embedding function provided');
     }
-
-    // For text queries, route through negation-aware embedding so that
-    // "notes without cilantro" ranks away from cilantro rather than toward it.
-    // Falls back to a plain embedding when no negation is present, and can be
-    // disabled with `negationAware: false`. Pre-embedded vector queries are
-    // used as-is (we can't recover the negation structure from a vector).
-    const queryVector = typeof query === 'string'
-      ? (options.negationAware === false
-          ? await this.embeddingFunction!(query)
-          : await buildNegationAwareQueryVector(query, this.embeddingFunction!))
-      : query;
-    const retriever = this.getRetriever();
-
-    if (options.mode === 'flat') {
-      return retriever.flatSearch(queryVector, options.k ?? options.finalK ?? 10);
+    const vector = Array.from(await this.embeddingFunction(text));
+    if (vector.length === 0 || !vector.every(Number.isFinite)) {
+      throw new Error('The embedding function returned an invalid vector');
     }
-
-    return retriever.search(queryVector, {
-      ...options,
-      finalK: options.finalK ?? options.k ?? 10,
-      episodeK: options.episodeK ?? options.k ?? 10
-    });
+    return vector;
   }
 
   /**
-   * Legacy flat search across all buckets. Kept as a compatibility fallback.
+   * Embed a query. With negation awareness (the default) "notes without
+   * cilantro" ranks away from cilantro rather than toward it. Vectors are used
+   * as they are: their negation structure cannot be recovered.
    */
+  public async embedQuery(query: string | Vector, options: { negationAware?: boolean } = {}): Promise<Vector> {
+    if (typeof query !== 'string') return query;
+    return options.negationAware === false
+      ? this.embed(query)
+      : buildNegationAwareQueryVector(query, text => this.embed(text));
+  }
+
+  /** Return the index over all live chunks, building it if needed. */
+  private getRetriever(): HierarchicalRetriever {
+    this.retriever ??= new HierarchicalRetriever(
+      Array.from(this.rootBuckets.values()).flatMap(bucket => bucket.liveChunks(true, false))
+    );
+    return this.retriever;
+  }
+
+  /**
+   * Search all memory, routed through the domain/category/trace hierarchy or
+   * flat across every chunk. Scores are similarity weighted by feedback and
+   * decay. Erased and expired memories are never returned.
+   */
+  public async searchMemory(query: string | Vector, options: SearchMemoryOptions = {}): Promise<HierarchicalSearchResponse> {
+    const queryVector = await this.embedQuery(query, options);
+    await this.restoring;
+
+    const retriever = this.getRetriever();
+    if (!retriever.accepts(queryVector.length)) {
+      throw new Error(`Query vector dimension mismatch: no stored memory has ${queryVector.length} dimensions`);
+    }
+
+    const k = options.finalK ?? options.k ?? 10;
+    const response = options.mode === 'flat'
+      ? retriever.flatSearch(queryVector, options.k ?? k)
+      : retriever.search(queryVector, { ...options, finalK: k, episodeK: options.episodeK ?? options.k ?? k });
+
+    const { minScore } = options;
+    const results = response.results.filter(({ score }) => minScore === undefined || score >= minScore);
+    this.recordAccesses(results);
+    return { ...response, results };
+  }
+
+  /** Flat search across all buckets. */
   public async flatSearchMemory(query: string | Vector, k: number = 10): Promise<SearchResult[]> {
     const response = await this.searchMemory(query, { mode: 'flat', k });
     return response.results.map(({ chunk, score }) => ({ chunk, score }));
   }
 
+  /** Exact search over the given buckets and everything below them. */
+  public async searchBuckets(
+    buckets: Bucket[],
+    query: string | Vector,
+    options: { k?: number; minScore?: number; negationAware?: boolean } = {}
+  ): Promise<SearchResult[]> {
+    const queryVector = await this.embedQuery(query, options);
+    await this.restoring;
+    const { minScore } = options;
+
+    const results = this.rankBuckets(buckets, queryVector, options.k ?? 10)
+      .flatMap(({ results }) => results)
+      .filter(({ score }) => minScore === undefined || score >= minScore)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, options.k ?? 10);
+    this.recordAccesses(results);
+    return results;
+  }
+
+  /** The root buckets whose best match for the query is strongest. */
+  public async findRelevantBuckets(query: string | Vector, k: number = 3): Promise<Array<{ bucket: Bucket; score: number }>> {
+    const queryVector = await this.embedQuery(query);
+    await this.restoring;
+    return this.rankBuckets(Array.from(this.rootBuckets.values()), queryVector, 1)
+      .map(({ bucket, results }) => ({ bucket, score: results[0].score }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, k);
+  }
+
+  /** Search each bucket, leaving out empty ones and those of another embedding size. */
+  private rankBuckets(buckets: Bucket[], queryVector: Vector, k: number): Array<{ bucket: Bucket; results: SearchResult[] }> {
+    const ranked: Array<{ bucket: Bucket; results: SearchResult[] }> = [];
+    let mismatch: unknown;
+    for (const bucket of buckets) {
+      try {
+        const results = bucket.search(queryVector, k, true, { recordAccess: false });
+        if (results.length > 0) ranked.push({ bucket, results });
+      } catch (error) {
+        mismatch ??= error;
+      }
+    }
+    if (ranked.length === 0 && mismatch) throw mismatch;
+    return ranked;
+  }
+
+  /** Accesses are saved with the next change; a pure read never writes. */
+  private recordAccesses(results: SearchResult[]): void {
+    const now = new Date();
+    for (const { chunk } of results) {
+      const live = this.liveChunk(chunk.id);
+      if (live) recordAccess(live, now);
+      recordAccess(chunk, now);
+    }
+  }
+
+  // --- Chunks --------------------------------------------------------------
+
+  /** Create a chunk from text: embed it, summarize it and fill in metadata defaults. */
+  public async createChunk(
+    content: string,
+    metadata: ChunkMetadataInput,
+    summarize: boolean = true
+  ): Promise<Chunk> {
+    const given = clonePlain(definedProps(metadata));
+    assertValidExpiry(given.expiresAt);
+    const embedding = await this.embed(content);
+    // Callers that want LLM-quality multi-level summaries use
+    // InfiniteContext.summarize(), which supplies an LLM client.
+    const summaries = summarize ? await this.summarizer.summarize(content, 1) : [];
+    const now = new Date().toISOString();
+
+    return {
+      id: randomUUID(),
+      content,
+      embedding,
+      metadata: {
+        id: randomUUID(),
+        timestamp: now,
+        ...defaultRetentionFields(),
+        ...given,
+        domain: given.domain || 'default',
+        source: given.source || 'user',
+        tags: given.tags ?? [],
+      },
+      summaries,
+      memory: {
+        weight: DEFAULT_MEMORY_WEIGHT,
+        lastAccessedAt: now,
+        accessCount: 0,
+        decayRate: DEFAULT_DECAY_RATE,
+      }
+    };
+  }
+
   /**
-   * Store a chunk in the appropriate storage provider based on tier priority
+   * Store a chunk and add it to a bucket, as one step: if storing fails the
+   * bucket is unchanged. A chunk with the same id is replaced wherever it is.
    *
-   * @param chunk - The chunk to store
-   * @param preferredTier - The preferred storage tier
+   * @returns A copy of the chunk as stored
+   */
+  public async addAndStoreChunk(bucket: Bucket, chunk: Chunk, preferredTier?: StorageTier): Promise<Chunk> {
+    this.requireOpen();
+    if (this.buckets.get(bucket.getId()) !== bucket) {
+      throw new Error(`Bucket ${bucket.getId()} does not belong to this memory store`);
+    }
+    const prepared = bucket.prepareChunk(chunk);
+    const isNew = !this.records.has(chunk.id);
+
+    await this.withChunkLock(chunk.id, async () => {
+      const location = await this.writeChunk(prepared, preferredTier);
+      if (this.buckets.get(bucket.getId()) !== bucket) {
+        this.records.delete(chunk.id);
+        this.queueBlobRemoval(location);
+        this.changed();
+        throw new Error(`Bucket ${bucket.getId()} was removed while the chunk was being stored`);
+      }
+      bucket.addChunk(prepared);
+      this.staleBlobs.delete(chunk.id);
+    });
+
+    try {
+      await this.save();
+    } catch (error) {
+      if (isNew) {
+        bucket.detachChunk(chunk.id, false);
+        const record = this.records.get(chunk.id);
+        if (record) this.queueBlobRemoval(record.location);
+        this.records.delete(chunk.id);
+        this.changed();
+      }
+      throw error;
+    }
+    return cloneChunk(prepared);
+  }
+
+  /**
+   * Store a chunk's content with a storage provider, preferring the given tier.
+   * Storing a chunk again updates its stored copy. The chunk's `metadata.hash`
+   * is set. This does not add it to a bucket: see {@link addAndStoreChunk}.
+   *
    * @returns The location where the chunk was stored
    */
-  public async storeChunk(
-    chunk: Chunk,
-    preferredTier: StorageTier = StorageTier.LOCAL
-  ): Promise<ChunkLocation> {
-    // Find available providers, starting with the preferred tier
-    const providers = Array.from(this.storageProviders.values())
-      .sort((a, b) => {
-        // Sort by tier (preferred first), then by available space (most first)
-        if (a.getTier() === preferredTier && b.getTier() !== preferredTier) {
-          return -1;
-        }
-        if (a.getTier() !== preferredTier && b.getTier() === preferredTier) {
-          return 1;
-        }
-        return a.getTier() - b.getTier();
-      });
+  public async storeChunk(chunk: Chunk, preferredTier?: StorageTier): Promise<ChunkLocation> {
+    this.requireOpen();
+    const location = await this.withChunkLock(chunk.id, () => this.writeChunk(chunk, preferredTier));
+    await this.save();
+    return { ...location };
+  }
 
+  private async writeChunk(chunk: Chunk, preferredTier?: StorageTier): Promise<ChunkLocation> {
+    const assertNotErased = () => {
+      const live = this.liveChunk(chunk.id);
+      if (live && isTombstone(live) && !isTombstone(chunk)) {
+        throw new Error(`Chunk ${chunk.id} has been erased and cannot be stored again`);
+      }
+      return live;
+    };
+
+    const live = assertNotErased();
+    const owner = this.owners.get(chunk.id);
+    chunk.metadata.hash = integrityVerifier.calculateChunkHash(chunk);
+    if (live && integrityVerifier.calculateChunkHash(live) === chunk.metadata.hash) {
+      live.metadata.hash = chunk.metadata.hash;
+    }
+
+    const existing = this.records.get(chunk.id);
+    const location = await this.writeBlob(chunk, existing?.location, preferredTier);
+    if (owner && !this.owners.has(chunk.id)) {
+      this.queueBlobRemoval(location);
+      this.changed();
+      throw new Error(`Chunk ${chunk.id} was removed while it was being stored`);
+    }
+    this.records.set(chunk.id, {
+      location,
+      bucketId: this.owners.get(chunk.id)?.getId() ?? existing?.bucketId,
+      metadata: tombstoneMetadata(chunk.metadata),
+      memory: chunk.memory && { ...chunk.memory },
+    });
+    this.manifest.markChanged();
+
+    // The chunk may have been erased while its content was on its way to storage.
+    const current = this.liveChunk(chunk.id);
+    if (current && isTombstone(current) && !isTombstone(chunk)) {
+      this.queueOverwrite(current);
+      this.changed();
+      assertNotErased();
+    }
+    // Memory and storage must not disagree about a chunk that was edited.
+    if (current && integrityVerifier.calculateChunkHash(current) !== chunk.metadata.hash) {
+      this.owners.get(chunk.id)!.updateChunk({ ...chunk, memory: current.memory }, false);
+    }
+    return location;
+  }
+
+  private async writeBlob(chunk: Chunk, existing?: ChunkLocation, preferredTier?: StorageTier): Promise<ChunkLocation> {
+    if (existing) {
+      const provider = this.storageProviders.get(existing.providerId);
+      const staysPut = preferredTier === undefined || provider?.getTier() === preferredTier;
+      if (provider && staysPut && await provider.isConnected()) {
+        return this.replaceBlob(existing, chunk);
+      }
+    }
+
+    const tier = preferredTier ?? StorageTier.LOCAL;
+    const distance = (provider: StorageProvider) => (provider.getTier() === tier ? -1 : provider.getTier());
+    const providers = Array.from(this.storageProviders.values()).sort((a, b) => distance(a) - distance(b));
     if (providers.length === 0) {
       throw new Error('No storage providers available');
     }
 
-    // Try each provider in order
-    let lastError: Error | undefined;
+    const data = serializeChunk(chunk);
+    const failures: string[] = [];
+    let cause: unknown;
     for (const provider of providers) {
-      if (!(await provider.isConnected())) {
-        continue;
-      }
-
       try {
-        // Check if there's enough space
-        const quota = await provider.getQuota();
-
-        chunk.metadata.hash = await this.calculateChunkHash(chunk);
-        // Serialize the chunk
-        const serializedChunk = Buffer.from(JSON.stringify(chunk));
-
-        if (quota.available >= serializedChunk.length) {
-          // Store the chunk
-          const location = await provider.store(serializedChunk, chunk.metadata);
-
-          // Remember where the chunk is stored
-          this.chunkLocations.set(chunk.id, location);
-          this.unhealthyChunkLocations.delete(chunk.id);
-          await this.saveManifest();
-
-          return location;
+        if (!(await provider.isConnected())) {
+          failures.push(`${provider.getName()} is not connected`);
+          continue;
         }
+        if ((await provider.getQuota()).available < data.length) {
+          failures.push(`${provider.getName()} is full`);
+          continue;
+        }
+        const location = await provider.store(data, blobMetadata(chunk));
+        if (existing && !sameLocation(existing, location)) this.queueBlobRemoval(existing);
+        return location;
       } catch (error) {
-        lastError = error as Error;
-        console.warn(`Failed to store chunk in provider ${provider.getName()}: ${error}`);
+        cause = error;
+        failures.push(`${provider.getName()} failed: ${messageOf(error)}`);
       }
     }
-
-    throw lastError || new Error('Failed to store chunk in any provider');
+    throw new Error(`Failed to store chunk in any provider: ${failures.join('; ')}`, { cause });
   }
 
   /**
-   * Retrieve a chunk from its stored location
-   *
-   * @param chunkId - The ID of the chunk to retrieve
-   * @returns The retrieved chunk
+   * Read a chunk back from storage, verifying its integrity. Deleted and expired
+   * chunks are refused; a redacted chunk is returned as its tombstone.
    */
   public async retrieveChunk(chunkId: string): Promise<Chunk> {
-    const unhealthy = this.unhealthyChunkLocations.get(chunkId);
-    if (unhealthy) {
-      throw new Error(`Chunk ${chunkId} is unhealthy: ${unhealthy.reason}`);
-    }
-
-    const location = this.chunkLocations.get(chunkId);
-
-    if (!location) {
-      throw new Error(`Chunk location not found for ID: ${chunkId}`);
-    }
-
-    const provider = this.storageProviders.get(location.providerId);
-
-    if (!provider) {
-      this.markChunkUnhealthy(chunkId, location, `Storage provider not found for ID: ${location.providerId}`);
-      throw new Error(`Storage provider not found for ID: ${location.providerId}`);
-    }
-
-    // Retrieve the serialized chunk
-    const serializedChunk = await provider.retrieve(location);
-
-    // Deserialize the chunk
-    try {
-      const chunk = JSON.parse(serializedChunk.toString('utf-8')) as Chunk;
-      const storedHash = chunk.metadata.hash as string | undefined;
-      if (storedHash) {
-        const currentHash = await this.calculateChunkHash({ ...chunk, metadata: { ...chunk.metadata, hash: undefined } });
-        if (currentHash !== storedHash) {
-          throw new Error(`Stored chunk integrity check failed for ID: ${chunkId}`);
-        }
-      }
-      // Honour the governance lifecycle: a deleted (or expired) chunk is not a
-      // valid read target, even by direct id. Redacted chunks are returned as
-      // their sanitized tombstone (content already replaced on disk).
+    await this.restoring;
+    const refuseUnlessRetrievable = (chunk: Chunk) => {
       if (!isRetrievable(chunk)) {
         throw new Error(`Chunk ${chunkId} is not retrievable (deleted or expired)`);
       }
-      return chunk;
-    } catch (error) {
-      this.markChunkUnhealthy(chunkId, location, `Failed to deserialize chunk: ${error}`);
-      throw new Error(`Failed to deserialize chunk: ${error}`);
-    }
-  }
-
-  /**
-   * Create a chunk from text content
-   *
-   * @param content - The text content
-   * @param metadata - The chunk metadata
-   * @param summarize - Whether to generate summaries for the chunk
-   * @returns The created chunk
-   */
-  public async createChunk(
-    content: string,
-    metadata: Partial<Omit<Metadata, 'id' | 'timestamp'>>,
-    summarize: boolean = true
-  ): Promise<Chunk> {
-    if (!this.embeddingFunction) {
-      throw new Error('No embedding function provided');
-    }
-
-    // Generate embedding
-    const embedding = await this.embeddingFunction(content);
-
-    // Generate summaries if requested
-    const summaries: ChunkSummary[] = summarize
-      ? await this.generateSummaries(content)
-      : [];
-
-    // Extract metadata with proper defaults
-    const domain = metadata.domain as string || 'default';
-    const source = metadata.source as string || 'user';
-    const tags = metadata.tags as string[] || [];
-
-    const now = new Date().toISOString();
-
-    // Create the chunk with complete metadata and memory lifecycle state
-    const chunk: Chunk = {
-      id: uuidv4(),
-      content,
-      embedding,
-      metadata: {
-        id: uuidv4(),
-        timestamp: now,
-        domain,
-        source,
-        tags,
-        ...defaultRetentionFields(),
-        ...metadata
-      },
-      summaries,
-      memory: {
-        weight: 1,
-        lastAccessedAt: now,
-        accessCount: 0,
-        decayRate: 0.01,
-      }
     };
 
+    const live = this.liveChunk(chunkId);
+    if (live) refuseUnlessRetrievable(live);
+    const pending = this.pendingErasures.get(chunkId);
+    if (pending?.kind === 'overwrite') {
+      refuseUnlessRetrievable(pending.tombstone);
+      return cloneChunk(pending.tombstone);
+    }
+
+    const record = this.records.get(chunkId);
+    if (!record) {
+      throw new Error(`Chunk location not found for ID: ${chunkId}`);
+    }
+    // The fault that kept a chunk from loading may be over: try again.
+    if (record.unhealthyReason && !live) {
+      await this.restoreRecord(chunkId, record);
+      if (record.unhealthyReason) {
+        throw new Error(`Chunk ${chunkId} is unhealthy: ${record.unhealthyReason}`);
+      }
+    }
+
+    const chunk = await this.readBlob(chunkId, record.location);
+    refuseUnlessRetrievable(chunk);
     return chunk;
   }
 
+  /** Read, parse and verify a stored chunk. */
+  private async readBlob(chunkId: string, location: ChunkLocation): Promise<Chunk> {
+    const provider = await this.connectedProvider(location.providerId);
+    const data = await provider.retrieve(location);
+
+    let chunk: Chunk;
+    try {
+      chunk = JSON.parse(data.toString('utf-8')) as Chunk;
+    } catch {
+      throw new Error(`Failed to deserialize chunk ${chunkId}`);
+    }
+    if (chunk?.id !== chunkId || typeof chunk.content !== 'string' || !Array.isArray(chunk.embedding) || !chunk.metadata) {
+      throw new Error(`Stored data is not chunk ${chunkId}`);
+    }
+    chunk.summaries ??= [];
+    const storedHash = chunk.metadata.hash;
+    if (typeof storedHash === 'string' && !integrityVerifier.matchesHash(chunk, storedHash)) {
+      throw new Error(`Stored chunk integrity check failed for ID: ${chunkId}`);
+    }
+    return chunk;
+  }
+
+  /** Stored chunks whose content cannot currently be read, and why. */
+  public getUnhealthyChunks(): Array<{ id: string; bucketId?: string; location: ChunkLocation; reason: string }> {
+    return Array.from(this.records)
+      .filter(([, record]) => record.unhealthyReason !== undefined)
+      .map(([id, record]) => ({
+        id, bucketId: record.bucketId, location: { ...record.location }, reason: record.unhealthyReason!,
+      }));
+  }
 
   /**
-   * Create or update a profile memory with retention metadata.
+   * Record user feedback for a chunk. Rebutted memories are marked stale and
+   * down-weighted, not deleted, so they can be audited or revived by approval.
+   *
+   * @returns The updated chunk, or undefined if no live chunk has this id
    */
-  public upsertProfileMemory(memory: Omit<ProfileMemory, 'id' | 'createdAt' | 'updatedAt' | 'retentionPolicy' | 'sensitivity' | 'deletionStatus'> & Partial<Pick<ProfileMemory, 'id' | 'createdAt' | 'retentionPolicy' | 'sensitivity' | 'deletionStatus'>>): ProfileMemory {
-    const existing = memory.id ? this.safetyProfileMemories.get(memory.id) : undefined;
-    const now = new Date().toISOString();
-    const profileMemory: ProfileMemory = {
-      ...defaultRetentionFields(),
-      ...existing,
-      ...memory,
-      id: memory.id || existing?.id || uuidv4(),
-      tags: memory.tags || existing?.tags || [],
-      createdAt: memory.createdAt || existing?.createdAt || now,
-      updatedAt: now,
+  public recordMemoryFeedback(chunkId: string, feedback: MemoryFeedback): Chunk | undefined {
+    this.requireUsable();
+    return this.owners.get(chunkId)?.recordMemoryFeedback(chunkId, feedback, false);
+  }
+
+  // --- Governance ----------------------------------------------------------
+
+  /** Whether a bucket, or one it is nested in, satisfies the query's bucket filters. */
+  private inBucketScope(bucket: Bucket, query: MemoryQuery): boolean {
+    if (query.bucket === undefined && query.bucketName === undefined && query.bucketId === undefined) return true;
+    const lineage: Bucket[] = [];
+    for (let next: Bucket | undefined = bucket; next; next = this.buckets.get(next.getParentId() ?? '')) {
+      lineage.push(next);
+    }
+    return (query.bucket === undefined || lineage.some(entry => entry.getName() === query.bucket))
+      && (query.bucketName === undefined || lineage.some(entry => entry.getName() === query.bucketName))
+      && (query.bucketId === undefined || lineage.some(entry => entry.getId() === query.bucketId));
+  }
+
+  /** Loaded chunks matching a query. A bucket filter also covers its sub-buckets. */
+  private matchingChunks(query: MemoryQuery): Array<{ bucket: Bucket; chunk: Chunk }> {
+    const facets = withoutBucketFilters(query);
+    return Array.from(this.buckets.values())
+      .filter(bucket => this.inBucketScope(bucket, query))
+      .flatMap(bucket => bucket.liveChunks(false)
+        .filter(chunk => memoryMatchesQuery(chunk, facets))
+        .map(chunk => ({ bucket, chunk })));
+  }
+
+  /** Stored chunks that are not loaded (offline or damaged) but match by their scoping metadata. */
+  private matchingUnloadedChunks(query: MemoryQuery): Chunk[] {
+    const facets = withoutBucketFilters(query);
+    const { includeDeleted: _deleted, includeExpired: _expired, ...conditions } = facets;
+    const unconditional = Object.keys(definedProps(conditions)).length === 0;
+    return this.unloadedRecords().flatMap(([id, record]) => {
+      const bucket = this.buckets.get(record.bucketId ?? '');
+      const metadata = record.metadata ?? ({ tags: [] as string[] } as unknown as Metadata);
+      const chunk: Chunk = { id, content: '', embedding: [], summaries: [], metadata };
+      const matches = bucket
+        // Stores from older versions lack the metadata: then only the bucket is known.
+        ? this.inBucketScope(bucket, query) && (record.metadata ? memoryMatchesQuery(chunk, facets) : unconditional)
+        : memoryMatchesQuery(chunk, query);
+      return matches ? [chunk] : [];
+    });
+  }
+
+  /** List chunks and profile memories matching the filters. */
+  public listMemories(query: MemoryQuery = {}): MemorySet {
+    return {
+      chunks: this.matchingChunks(query).map(({ chunk }) => cloneChunk(chunk)),
+      profileMemories: Array.from(this.profiles.facts.values())
+        .filter(memory => memoryMatchesQuery(memory, query))
+        .map(clonePlain),
+      userProfiles: Array.from(this.profiles.profiles.values())
+        .filter(profile => userProfileMatchesQuery(profile, query))
+        .map(clonePlain),
     };
-
-    this.safetyProfileMemories.set(profileMemory.id, profileMemory);
-    this.persistManifestInBackground();
-    return profileMemory;
   }
 
   /**
-   * List chunk and profile memories matching safety filters.
+   * Erase the content of matching memories, expired ones included, keeping
+   * markers for audit. `{}` matches everything; a filter that is present but
+   * empty is rejected. Await {@link flush} to know the erasure is on disk.
    */
-  public listMemories(query: MemoryQuery = {}): { chunks: Chunk[]; profileMemories: ProfileMemory[]; userProfiles: UserProfileMemory[] } {
-    const chunks = Array.from(this.rootBuckets.values())
-      .flatMap(bucket => bucket.getAllChunks(true, true))
-      .filter(chunk => memoryMatchesQuery(chunk, query));
-    const profileMemories = Array.from(this.safetyProfileMemories.values())
-      .filter(memory => memoryMatchesQuery(memory, query));
-    const userProfiles = Array.from(this.profileMemories.values())
-      .filter(profile => userProfileMatchesQuery(profile, query))
-      .map(profile => this.applyProfilePrivacy(profile));
-    return { chunks, profileMemories, userProfiles };
+  public redactMemories(query: MemoryQuery, reason?: string, options: MemoryMutationOptions = {}): MemoryMutationResult {
+    return this.eraseMemories('redact', query, reason, options);
   }
 
   /**
-   * Redact matching memories while preserving tombstones for auditability.
+   * Like {@link redactMemories}, and mark the memories deleted: they no longer
+   * appear unless `includeDeleted` is set.
    */
-  public redactMemories(query: MemoryQuery, reason?: string): MemoryMutationResult {
-    return this.mutateMemories(
-      'redact',
-      query,
-      chunk => redactChunk(chunk, reason),
-      memory => redactProfileMemory(memory, reason),
-      profile => redactUserProfile(profile, reason),
-      reason
-    );
+  public deleteMemories(query: MemoryQuery, reason?: string, options: MemoryMutationOptions = {}): MemoryMutationResult {
+    return this.eraseMemories('delete', { ...query, includeDeleted: true }, reason, options);
   }
 
-  /**
-   * Mark matching memories deleted while retaining deletion markers.
-   */
-  public deleteMemories(query: MemoryQuery, reason?: string): MemoryMutationResult {
-    return this.mutateMemories(
-      'delete',
-      { ...query, includeDeleted: true },
-      chunk => deleteChunkMarker(chunk, reason),
-      memory => deleteProfileMemoryMarker(memory, reason),
-      profile => deleteUserProfileMarker(profile, reason),
-      reason
-    );
+  /** Delete the content of every memory whose expiry date has passed. */
+  public purgeExpired(reason: string = 'expired'): MemoryMutationResult {
+    return this.eraseMemories('delete', { includeDeleted: true }, reason, {}, record => isExpired(record));
   }
 
-  /**
-   * Export matching memories with redacted/deleted records sanitized.
-   */
-  public exportMemories(query: MemoryQuery = {}): { chunks: Chunk[]; profileMemories: ProfileMemory[]; userProfiles: UserProfileMemory[] } {
-    const memories = this.listMemories({ ...query, includeDeleted: query.includeDeleted ?? false });
-    const result = {
-      chunks: memories.chunks
-        .map(chunk => sanitizeChunkForExport(chunk, !!query.includeDeleted))
-        .filter((chunk): chunk is Chunk => chunk !== null),
-      profileMemories: memories.profileMemories.map(memory => {
-        if (memory.deletionStatus === DeletionStatus.REDACTED || memory.deletionStatus === DeletionStatus.DELETED) {
-          return redactProfileMemory(memory, memory.deletionReason);
-        }
-        return { ...memory };
-      }),
-      userProfiles: memories.userProfiles
-        .map(profile => sanitizeUserProfileForExport(profile, !!query.includeDeleted))
-        .filter((profile): profile is UserProfileMemory => profile !== null),
+  private eraseMemories(
+    operation: 'redact' | 'delete',
+    query: MemoryQuery,
+    reason: string | undefined,
+    options: MemoryMutationOptions,
+    only?: (record: Chunk | ProfileMemory) => boolean
+  ): MemoryMutationResult {
+    this.requireUsable();
+    assertExplicitQuery(query);
+    const scope: MemoryQuery = { ...query, includeExpired: true };
+    const deleting = operation === 'delete';
+    const affected: ReceiptAffectedRecord[] = [];
+    let matched = 0;
+    let held = 0;
+
+    /** Count a match and decide whether it still has to be erased. */
+    const shouldErase = (record: Chunk | ProfileMemory | UserProfileMemory): boolean => {
+      matched++;
+      const done = deleting ? statusOf(record) === DeletionStatus.DELETED : isTombstone(record);
+      if (done) return false;
+      const onHold = !('preferences' in record) && isOnLegalHold(record) && !isTombstone(record);
+      if (onHold && !options.overrideLegalHold) {
+        held++;
+        return false;
+      }
+      return true;
     };
+    const attest = (id: string, type: ReceiptAffectedRecord['type'], before: string, after: string) => {
+      affected.push({ id, type, beforeHash: this.ledger.fingerprint(before), afterHash: hashContent(after) });
+    };
+    const eraseChunk = (chunk: Chunk) => (deleting ? deleteChunkMarker(chunk, reason) : redactChunk(chunk, reason));
 
-    // Attest what was disclosed by an export (a data-subject access request is a
-    // governed operation under ADR 0001).
-    const affected: ReceiptAffectedRecord[] = [
-      ...result.chunks.map((chunk): ReceiptAffectedRecord => ({ id: chunk.id, type: 'chunk', beforeHash: hashContent(chunk.content) })),
-      ...result.profileMemories.map((memory): ReceiptAffectedRecord => ({ id: memory.id, type: 'profile-memory', beforeHash: hashContent(this.stringifyForHashValue(memory.value)) })),
-      ...result.userProfiles.map((profile): ReceiptAffectedRecord => ({ id: profile.id, type: 'user-profile', beforeHash: hashContent(JSON.stringify(profile.preferences ?? [])) })),
-    ];
-    const total = affected.length;
-    this.recordGovernanceReceipt('export', total, total, affected);
-    if (total > 0) {
-      this.persistManifestInBackground();
+    const touched = new Map<Bucket, Metadata[]>();
+    for (const { bucket, chunk } of this.matchingChunks(scope)) {
+      if ((only && !only(chunk)) || !shouldErase(chunk)) continue;
+      const erased = eraseChunk(chunk);
+      attest(chunk.id, 'chunk', chunk.content, erased.content);
+      touched.set(bucket, [...(touched.get(bucket) ?? []), chunk.metadata]);
+      bucket.updateChunk(erased, false);
     }
 
+    for (const chunk of this.matchingUnloadedChunks(scope)) {
+      if ((only && !only(chunk)) || !shouldErase(chunk)) continue;
+      const erased = eraseChunk(chunk);
+      // The content cannot be read, so there is nothing to fingerprint.
+      affected.push({ id: chunk.id, type: 'chunk', beforeHash: 'unavailable', afterHash: hashContent(erased.content) });
+      this.records.get(chunk.id)!.metadata = erased.metadata;
+      this.queueOverwrite(erased);
+    }
+
+    for (const fact of Array.from(this.profiles.facts.values())) {
+      if (!memoryMatchesQuery(fact, scope) || (only && !only(fact)) || !shouldErase(fact)) continue;
+      const erased = deleting ? deleteProfileMemoryMarker(fact, reason) : redactProfileMemory(fact, reason);
+      attest(fact.id, 'profile-memory', contentOf(fact.value), contentOf(erased.value));
+      this.profiles.facts.set(fact.id, erased);
+    }
+
+    for (const profile of only ? [] : Array.from(this.profiles.profiles.values())) {
+      if (!userProfileMatchesQuery(profile, scope) || !shouldErase(profile)) continue;
+      const erased = deleting ? deleteUserProfileMarker(profile, reason) : redactUserProfile(profile, reason);
+      attest(profile.id, 'user-profile', contentOf(profileContent(profile)), contentOf(profileContent(erased)));
+      this.profiles.profiles.set(profile.id, erased);
+    }
+
+    if (affected.length > 0) {
+      this.neutralizeDerivedNames(touched);
+      this.ledger.append({
+        operation,
+        reason,
+        matched,
+        changed: affected.length,
+        ...(held > 0 ? { held } : {}),
+        ...(options.overrideLegalHold ? { legalHoldOverridden: true as const } : {}),
+        affected,
+      });
+      this.changed();
+    }
+    return { matched, changed: affected.length, ...(held > 0 ? { held } : {}) };
+  }
+
+  /**
+   * Trace buckets are named after the prompt that created them. Once nothing
+   * live is left in one, its name must not outlive the erased text.
+   */
+  private neutralizeDerivedNames(touched: Map<Bucket, Metadata[]>): void {
+    const isEmpty = (bucket: Bucket) => bucket.liveChunks().every(isTombstone);
+    for (const [bucket, erased] of touched) {
+      const derived = bucket.hasDerivedName() || erased.some(metadata => isInferredTraceName(metadata, bucket.getName()));
+      if (derived && isEmpty(bucket)) bucket.rename(neutralName(bucket));
+
+      let parentId = bucket.getParentId();
+      while (parentId) {
+        const parent = this.buckets.get(parentId);
+        if (parent?.hasDerivedName() && isEmpty(parent)) parent.rename(neutralName(parent));
+        parentId = parent?.getParentId();
+      }
+    }
+  }
+
+  /**
+   * Export matching memories; the content of erased ones is never included. A
+   * governance receipt attests what was disclosed.
+   */
+  public exportMemories(query: MemoryQuery = {}): MemorySet {
+    this.requireUsable();
+    const includeDeleted = !!query.includeDeleted;
+    const memories = this.listMemories(query);
+    const present = <T>(value: T | null): value is T => value !== null;
+    const result: MemorySet = {
+      chunks: memories.chunks.map(chunk => sanitizeChunkForExport(chunk, includeDeleted)).filter(present),
+      profileMemories: memories.profileMemories
+        .map(memory => sanitizeProfileMemoryForExport(memory, includeDeleted)).filter(present),
+      userProfiles: memories.userProfiles
+        .map(profile => sanitizeUserProfileForExport(profile, includeDeleted)).filter(present),
+    };
+
+    const affected: ReceiptAffectedRecord[] = [
+      ...result.chunks.map(({ id, content }) => ({ id, type: 'chunk' as const, beforeHash: hashContent(content) })),
+      ...result.profileMemories.map(({ id, value }) =>
+        ({ id, type: 'profile-memory' as const, beforeHash: hashContent(contentOf(value)) })),
+      ...result.userProfiles.map(profile =>
+        ({ id: profile.id, type: 'user-profile' as const, beforeHash: hashContent(contentOf(profileContent(profile))) })),
+    ];
+    this.ledger.append({ operation: 'export', matched: affected.length, changed: affected.length, affected });
+    this.changed();
     return result;
   }
 
-  private mutateMemories(
-    operation: GovernanceOperation,
-    query: MemoryQuery,
-    chunkMutator: (chunk: Chunk) => Chunk,
-    profileMutator: (memory: ProfileMemory) => ProfileMemory,
-    userProfileMutator: (profile: UserProfileMemory) => UserProfileMemory,
-    reason?: string
-  ): MemoryMutationResult {
-    let matched = 0;
-    let changed = 0;
-    const affected: ReceiptAffectedRecord[] = [];
-    const mutatedChunks: Chunk[] = [];
-
-    for (const bucket of this.rootBuckets.values()) {
-      for (const chunk of bucket.getAllChunks(true, true)) {
-        if (!memoryMatchesQuery(chunk, query)) continue;
-        matched++;
-        const beforeHash = hashContent(chunk.content);
-        const updated = chunkMutator(chunk);
-        if (bucket.updateChunk(updated, true)) {
-          changed++;
-          mutatedChunks.push(updated);
-          affected.push({ id: chunk.id, type: 'chunk', beforeHash, afterHash: hashContent(updated.content) });
-        }
-      }
-    }
-
-    for (const memory of this.safetyProfileMemories.values()) {
-      if (!memoryMatchesQuery(memory, query)) continue;
-      matched++;
-      const beforeHash = hashContent(this.stringifyForHashValue(memory.value));
-      const updated = profileMutator(memory);
-      this.safetyProfileMemories.set(memory.id, updated);
-      changed++;
-      affected.push({ id: memory.id, type: 'profile-memory', beforeHash, afterHash: hashContent(this.stringifyForHashValue(updated.value)) });
-    }
-
-    for (const profile of this.profileMemories.values()) {
-      if (!userProfileMatchesQuery(profile, query)) continue;
-      matched++;
-      const beforeHash = hashContent(JSON.stringify(profile.preferences ?? []));
-      const updated = userProfileMutator(profile);
-      this.profileMemories.set(profile.id, updated);
-      changed++;
-      affected.push({ id: profile.id, type: 'user-profile', beforeHash, afterHash: hashContent(JSON.stringify(updated.preferences ?? [])) });
-    }
-
-    if (changed > 0) {
-      this.recordGovernanceReceipt(operation, matched, changed, affected, reason);
-      // Durably overwrite each mutated chunk's on-disk blob so the original
-      // content cannot be resurrected on restart — making the operation the
-      // governance receipt attests actually permanent. Runs on the same
-      // background queue as the manifest (drained by shutdown), in order, so the
-      // manifest captures any location change from the rewrite.
-      for (const chunk of mutatedChunks) {
-        this.enqueueBackgroundWrite(() => this.persistChunkMutation(chunk));
-      }
-      this.persistManifestInBackground();
-    }
-
-    return { matched, changed };
-  }
-
-  /**
-   * Overwrite a mutated (redacted/deleted) chunk's stored blob so the erasure is
-   * durable. Prefers an in-place provider update; otherwise stores the sanitized
-   * blob and removes the original so pre-mutation content never outlives the op.
-   */
-  private async persistChunkMutation(chunk: Chunk): Promise<void> {
-    const location = this.chunkLocations.get(chunk.id);
-    if (!location) {
-      return;
-    }
-
-    const provider = this.storageProviders.get(location.providerId);
-    if (!provider || !(await provider.isConnected())) {
-      return;
-    }
-
-    chunk.metadata.hash = await this.calculateChunkHash(chunk);
-    const serialized = Buffer.from(JSON.stringify(chunk));
-
-    if (typeof provider.update === 'function') {
-      const updated = await provider.update(location, serialized, chunk.metadata);
-      this.chunkLocations.set(chunk.id, updated);
-      return;
-    }
-
-    // Fallback for providers without in-place update: write the sanitized blob
-    // first, repoint the location, then delete the original so a crash mid-way
-    // never loses the tombstone while still erasing the original content.
-    const newLocation = await provider.store(serialized, chunk.metadata);
-    this.chunkLocations.set(chunk.id, newLocation);
-    if (newLocation.key !== location.key || newLocation.providerId !== location.providerId) {
-      try {
-        await provider.delete(location);
-      } catch (error) {
-        console.warn(`Failed to remove pre-mutation chunk blob ${chunk.id}: ${error}`);
-      }
-    }
-  }
-
-  /**
-   * Append a write onto the same serialized background queue used for the
-   * manifest, so ordering is preserved and shutdown() drains it before exit.
-   */
-  private enqueueBackgroundWrite(task: () => Promise<void>): void {
-    if (this.isShutdown) {
-      return;
-    }
-    this.manifestSaveQueue = this.manifestSaveQueue
-      .then(task)
-      .catch(error => {
-        console.warn(`Failed background write: ${error}`);
-      });
-  }
-
-  /**
-   * Append a signed, chained governance receipt for a governed operation. The
-   * receipt's `prev` references the previous receipt's hash, so any later
-   * tampering with the chain is detectable against {@link getSigningPublicJwk}.
-   */
-  private recordGovernanceReceipt(
-    operation: GovernanceOperation,
-    matched: number,
-    changed: number,
-    affected: ReceiptAffectedRecord[],
-    reason?: string
-  ): void {
-    const signer = this.activeSigner();
-    if (!signer) {
-      return;
-    }
-
-    const prev = this.governanceReceipts.length > 0
-      ? receiptHash(this.governanceReceipts[this.governanceReceipts.length - 1])
-      : null;
-
-    const receipt = signer.sign({
-      schema: 'infinitecontext.governance_receipt.v1',
-      operation,
-      timestamp: new Date().toISOString(),
-      reason,
-      matched,
-      changed,
-      affected,
-      prev,
-    });
-
-    this.governanceReceipts.push(receipt);
-  }
-
-  /**
-   * The append-only chain of signed governance receipts (defensive copy).
-   */
+  /** The append-only chain of signed governance receipts, as a copy. */
   public getGovernanceReceipts(): GovernanceReceipt[] {
-    return this.governanceReceipts.map(receipt => ({ ...receipt, payload: { ...receipt.payload } }));
+    return this.ledger.list();
   }
 
   /** The active signing identity's public key material (JWK + kid). */
   public getSigningPublicJwk(): (JsonWebKey & { kid: string }) | undefined {
-    return this.activeSigner()?.publicJwk();
+    return this.ledger.publicJwk();
   }
 
   /**
@@ -1017,549 +1396,314 @@ export class MemoryManager {
    * signed before/after any key rotation. Suitable for publishing as JWKS.
    */
   public getSigningJwks(): Array<JsonWebKey & { kid: string }> {
-    return Array.from(this.signers.values()).map(signer => signer.publicJwk());
+    return this.ledger.publicJwks();
   }
 
   /** Verify a single receipt against whichever keyring key signed it (by kid). */
   public verifyGovernanceReceipt(receipt: GovernanceReceipt): boolean {
-    const key = this.signers.get(receipt.kid)?.publicKey;
-    return key ? verifyReceipt(receipt, key) : false;
+    return this.ledger.verify(receipt);
   }
 
   /**
-   * Verify the full receipt chain (signatures + prev links), resolving each
-   * receipt's key by kid so chains spanning a rotation still verify. Returns the
-   * index of the first broken receipt, or -1 when the chain is intact.
+   * Verify the full receipt chain (signatures + prev links). Returns the index
+   * of the first broken receipt, or -1 when the chain is intact.
    */
   public verifyGovernanceReceiptChain(): number {
-    return verifyReceiptChainWith(this.governanceReceipts, kid => this.signers.get(kid)?.publicKey);
+    return this.ledger.verifyChain();
+  }
+
+  /** Whether a receipt records the erasure of exactly this content. */
+  public matchesErasedContent(receipt: GovernanceReceipt, recordId: string, content: string): boolean {
+    return this.ledger.matchesFingerprint(receipt, recordId, content);
   }
 
   /**
    * Rotate the signing key: generate a fresh Ed25519 identity, make it active,
-   * and retain the previous keys so older receipts remain verifiable. Returns
-   * the new active kid.
+   * and retain the previous keys so older receipts remain verifiable.
+   *
+   * @returns The new active key id
    */
   public async rotateSigningKey(): Promise<string> {
-    const signer = ReceiptSigner.generate();
-    this.signers.set(signer.kid, signer);
-    this.activeKid = signer.kid;
-    await this.persistSigner(signer);
-    await this.writeKeyring();
-    return signer.kid;
+    this.requireOpen();
+    return this.ledger.rotate();
   }
 
-  private activeSigner(): ReceiptSigner | undefined {
-    return this.activeKid ? this.signers.get(this.activeKid) : undefined;
-  }
-
-  /** Coerce an arbitrary stored value into a stable string for content hashing. */
-  private stringifyForHashValue(value: unknown): string {
-    return typeof value === 'string' ? value : JSON.stringify(value ?? null);
-  }
-
-  private governanceDir(): string {
-    return path.join(this.basePath, 'governance');
-  }
-
-  private async persistSigner(signer: ReceiptSigner): Promise<void> {
-    const keysDir = path.join(this.governanceDir(), 'keys');
-    await fs.mkdir(keysDir, { recursive: true });
-    await fs.writeFile(path.join(keysDir, `${signer.kid}.pem`), signer.exportPrivateKeyPem(), { encoding: 'utf-8', mode: 0o600 });
-  }
-
-  private async writeKeyring(): Promise<void> {
-    const keyring = { activeKid: this.activeKid, kids: Array.from(this.signers.keys()) };
-    await fs.mkdir(this.governanceDir(), { recursive: true });
-    await fs.writeFile(path.join(this.governanceDir(), 'keyring.json'), JSON.stringify(keyring, null, 2), 'utf-8');
-  }
+  // --- Monitoring ----------------------------------------------------------
 
   /**
-   * Load the governance keyring (all keys + the active kid), migrating a legacy
-   * single `signing-key.pem` if present, and generating a fresh key on first run.
-   */
-  private async loadOrCreateKeyring(): Promise<void> {
-    const dir = this.governanceDir();
-
-    // Preferred: a keyring with one PEM per kid.
-    try {
-      const keyring = JSON.parse(await fs.readFile(path.join(dir, 'keyring.json'), 'utf-8')) as { activeKid?: string; kids?: string[] };
-      for (const kid of keyring.kids ?? []) {
-        try {
-          const pem = await fs.readFile(path.join(dir, 'keys', `${kid}.pem`), 'utf-8');
-          const signer = ReceiptSigner.fromPrivateKeyPem(pem);
-          this.signers.set(signer.kid, signer);
-        } catch (error) {
-          console.warn(`Failed to load governance key ${kid}: ${error}`);
-        }
-      }
-      this.activeKid = keyring.activeKid && this.signers.has(keyring.activeKid)
-        ? keyring.activeKid
-        : Array.from(this.signers.keys())[0];
-      if (this.activeKid) {
-        return;
-      }
-    } catch (error: any) {
-      if (error?.code !== 'ENOENT') {
-        console.warn(`Failed to load governance keyring; reinitializing: ${error}`);
-      }
-    }
-
-    // Migrate a legacy single-key file written before key rotation existed.
-    try {
-      const legacy = await fs.readFile(path.join(dir, 'signing-key.pem'), 'utf-8');
-      const signer = ReceiptSigner.fromPrivateKeyPem(legacy);
-      this.signers.set(signer.kid, signer);
-      this.activeKid = signer.kid;
-      await this.persistSigner(signer);
-      await this.writeKeyring();
-      return;
-    } catch {
-      // No legacy key; fall through to fresh generation.
-    }
-
-    const signer = ReceiptSigner.generate();
-    this.signers.set(signer.kid, signer);
-    this.activeKid = signer.kid;
-    await this.persistSigner(signer);
-    await this.writeKeyring();
-  }
-
-  private async calculateChunkHash(chunk: Chunk): Promise<string> {
-    const { calculateChunkHash } = await import('../utils/IntegrityVerifier.js');
-    return calculateChunkHash(chunk);
-  }
-
-  /**
-   * Generate summaries for a chunk of text
-   *
-   * @param content - The text content
-   * @returns An array of summaries at different levels
-   */
-  private async generateSummaries(content: string): Promise<ChunkSummary[]> {
-    // Use the extractive (client-free) summarizer for a real summary + concepts,
-    // rather than naive truncation. Callers that want LLM-quality multi-level
-    // summaries use InfiniteContext.summarize(), which supplies an LLM client.
-    return this.summarizer.summarize(content, 1);
-  }
-
-  /**
-   * Record user feedback for a memory chunk across all buckets.
-   *
-   * Rebutted memories are marked stale and down-weighted, not deleted, so they
-   * can still be audited or revived by later approval.
-   *
-   * @param chunkId - The chunk ID receiving feedback
-   * @param feedback - Approval, neutral signal, or rebuttal
-   * @returns The updated chunk, or undefined if no chunk matched
-   */
-  public recordMemoryFeedback(chunkId: string, feedback: MemoryFeedback): Chunk | undefined {
-    for (const bucket of this.rootBuckets.values()) {
-      const chunk = bucket.recordMemoryFeedback(chunkId, feedback, true);
-      if (chunk) {
-        return chunk;
-      }
-    }
-
-    return undefined;
-  }
-
-  /**
-   * Add a memory alert handler
-   *
-   * @param handler - The handler function to add
+   * Add a memory alert handler. Without any handler, alerts are logged with
+   * `console.warn`.
    */
   public addAlertHandler(handler: (alert: MemoryAlert) => void): void {
     this.alertHandlers.push(handler);
   }
 
-  /**
-   * Remove a memory alert handler
-   *
-   * @param handler - The handler function to remove
-   * @returns True if the handler was removed, false if not found
-   */
+  /** Remove a memory alert handler. Returns false if it was not registered. */
   public removeAlertHandler(handler: (alert: MemoryAlert) => void): boolean {
     const index = this.alertHandlers.indexOf(handler);
-    if (index >= 0) {
-      this.alertHandlers.splice(index, 1);
-      return true;
-    }
-    return false;
+    if (index < 0) return false;
+    this.alertHandlers.splice(index, 1);
+    return true;
   }
 
-  /**
-   * Get all current memory alerts
-   *
-   * @param includeAcknowledged - Whether to include acknowledged alerts
-   * @returns Array of alerts
-   */
+  /** Get current memory alerts. */
   public getMemoryAlerts(includeAcknowledged: boolean = false): MemoryAlert[] {
     return this.memoryMonitor.getAlerts(includeAcknowledged);
   }
 
-  /**
-   * Acknowledge a memory alert
-   *
-   * @param alertId - The ID of the alert to acknowledge
-   * @returns True if the alert was found and acknowledged, false otherwise
-   */
+  /** Acknowledge a memory alert. Returns false if it does not exist. */
   public acknowledgeMemoryAlert(alertId: string): boolean {
     return this.memoryMonitor.acknowledgeAlert(alertId);
   }
 
-  /**
-   * Get memory usage statistics
-   *
-   * @returns Memory usage statistics
-   */
-  public async getMemoryStats(): Promise<any> {
+  /** Get memory usage statistics. */
+  public async getMemoryStats(): ReturnType<MemoryMonitor['getMemoryStats']> {
     return this.memoryMonitor.getMemoryStats();
   }
 
-  /**
-   * Start monitoring memory usage
-   */
-  public startMemoryMonitoring(): void {
-    // Update the monitor with current buckets and providers
-    this.memoryMonitor.registerBuckets(this.rootBuckets);
-    this.memoryMonitor.registerProviders(this.storageProviders);
+  /** Check thresholds now and return the unacknowledged alerts. */
+  public async checkMemory(): Promise<MemoryAlert[]> {
+    await this.memoryMonitor.checkNow();
+    return this.memoryMonitor.getAlerts();
+  }
 
-    // Start monitoring
+  /** Start checking memory usage periodically. */
+  public startMemoryMonitoring(config?: Partial<Omit<MemoryMonitorConfig, 'alertCallback'>>): void {
+    if (config) this.memoryMonitor.configure(config);
     this.memoryMonitor.startMonitoring();
   }
 
-  /**
-   * Stop monitoring memory usage
-   */
+  /** Stop checking memory usage. */
   public stopMemoryMonitoring(): void {
     this.memoryMonitor.stopMonitoring();
   }
 
-  /**
-   * Gracefully shut down the memory manager.
-   *
-   * Stops the monitoring timer and flushes any in-flight background manifest
-   * writes, then blocks further background persistence. Callers (and tests)
-   * should await this before discarding the instance or its base directory to
-   * avoid writes racing against teardown.
-   */
-  public async shutdown(): Promise<void> {
-    if (this.isShutdown) {
-      await this.manifestSaveQueue.catch(() => {});
-      return;
-    }
-
-    this.memoryMonitor.stopMonitoring();
-
-    // Block further background persistence first, so nothing new is appended to
-    // the queue while we drain it.
-    this.isShutdown = true;
-
-    // Drain any queued background writes that were scheduled before shutdown.
-    await this.manifestSaveQueue.catch(() => {});
-  }
-
-  /**
-   * Handle a memory alert
-   *
-   * @param alert - The alert to handle
-   */
   private handleMemoryAlert(alert: MemoryAlert): void {
-    // Notify all registered handlers
+    if (this.alertHandlers.length === 0) {
+      console.warn(`Memory Alert [${alert.severity}]: ${alert.message}`);
+    }
     for (const handler of this.alertHandlers) {
       try {
         handler(alert);
       } catch (error) {
-        console.error('Error in memory alert handler:', error);
+        console.error('Error in memory alert handler:', messageOf(error));
       }
     }
-
-    // Log the alert
-    console.warn(`Memory Alert [${alert.severity}]: ${alert.message}`);
   }
 
-  public async findRelevantBuckets(
-    query: string | Vector,
-    k: number = 3
-  ): Promise<Array<{ bucket: Bucket, score: number }>> {
-    if (!this.embeddingFunction && typeof query === 'string') {
-      throw new Error('No embedding function provided');
-    }
-
-    // Convert query to vector if it's a string
-    const queryVector = typeof query === 'string'
-      ? await this.embeddingFunction!(query)
-      : query;
-
-    // Calculate relevance scores for each bucket
-    const results: Array<{ bucket: Bucket, score: number }> = [];
-
-    for (const bucket of this.rootBuckets.values()) {
-      // Get a sample of chunks from the bucket
-      const searchResults = bucket.search(queryVector, 5, true);
-
-      if (searchResults.length === 0) {
-        continue;
-      }
-
-      // Calculate average score
-      const avgScore = searchResults.reduce((sum, result) => sum + result.score, 0) / searchResults.length;
-
-      results.push({
-        bucket,
-        score: avgScore
-      });
-    }
-
-    // Sort by score (descending) and limit to k results
-    results.sort((a, b) => b.score - a.score);
-
-    return results.slice(0, k);
-  }
-
-  private persistManifestInBackground(): void {
-    if (this.isInitializing || this.isShutdown) {
-      return;
-    }
-
-    this.manifestSaveQueue = this.manifestSaveQueue
-      .then(() => this.writeManifest())
-      .catch((error) => {
-        console.warn(`Failed to persist memory manifest: ${error}`);
-      });
-  }
-
-  private async saveManifest(): Promise<void> {
-    if (this.isInitializing) {
-      return;
-    }
-
-    this.manifestSaveQueue = this.manifestSaveQueue.then(() => this.writeManifest());
-    await this.manifestSaveQueue;
-  }
-
-  private async writeManifest(): Promise<void> {
-    await fs.mkdir(this.basePath, { recursive: true });
-
-    const manifest = this.createManifest();
-    const tempPath = `${this.manifestPath}.tmp`;
-    await fs.writeFile(tempPath, JSON.stringify(manifest, null, 2), 'utf-8');
-    await fs.rename(tempPath, this.manifestPath);
-  }
+  // --- Manifest ------------------------------------------------------------
 
   private createManifest(): MemoryManifest {
-    const bucketChunkIds = new Map<string, string>();
-    const buckets = Array.from(this.rootBuckets.values()).map((bucket) => this.serializeBucket(bucket, bucketChunkIds));
-    const chunks: ManifestChunk[] = [];
-
-    for (const [id, location] of this.chunkLocations.entries()) {
-      chunks.push({
+    const chunkIds = new Map<string, string[]>();
+    const chunks = Array.from(this.records, ([id, record]): ManifestChunk => {
+      const live = this.liveChunk(id);
+      const bucketId = this.owners.get(id)?.getId() ?? record.bucketId;
+      if (bucketId) {
+        const ids = chunkIds.get(bucketId);
+        if (ids) ids.push(id);
+        else chunkIds.set(bucketId, [id]);
+      }
+      return {
         id,
-        bucketId: bucketChunkIds.get(id),
-        location,
-        healthy: true
-      });
-    }
-
-    for (const [id, unhealthy] of this.unhealthyChunkLocations.entries()) {
-      chunks.push({
-        id,
-        bucketId: bucketChunkIds.get(id),
-        location: unhealthy.location,
-        healthy: false,
-        unhealthyReason: unhealthy.reason
-      });
-    }
+        bucketId,
+        location: record.location,
+        healthy: record.unhealthyReason === undefined,
+        unhealthyReason: record.unhealthyReason,
+        metadata: live ? tombstoneMetadata(live.metadata) : record.metadata,
+        memory: live?.memory ?? record.memory,
+      };
+    });
 
     return {
       version: 1,
       updatedAt: new Date().toISOString(),
-      providers: Array.from(this.storageProviders.values()).map((provider) => this.serializeProvider(provider)),
-      buckets,
+      providers: Array.from(this.storageProviders.values(), provider => this.serializeProvider(provider)),
+      buckets: Array.from(this.rootBuckets.values(), bucket => serializeBucket(bucket, chunkIds)),
       chunks,
-      profileMemories: Array.from(this.safetyProfileMemories.values()),
-      userProfiles: Array.from(this.profileMemories.values()).map((profile) => ({
-        profile,
-        location: this.profileLocations.get(profile.id),
-      })),
-      governanceReceipts: this.governanceReceipts,
+      profileMemories: Array.from(this.profiles.facts.values()),
+      userProfiles: Array.from(this.profiles.profiles.values(), profile => ({ profile })),
+      profilePrivacy: this.profiles.getPrivacy(),
+      governanceReceipts: this.ledger.raw() as GovernanceReceipt[],
+      pendingErasures: Array.from(this.pendingErasures.values()),
     };
   }
 
   private serializeProvider(provider: StorageProvider): ManifestProvider {
-    const base: ManifestProvider = {
-      id: provider.getId(),
-      name: provider.getName(),
-      tier: provider.getTier(),
-      type: 'external'
-    };
-
-    if (provider instanceof LocalStorageProvider) {
-      return {
-        ...base,
-        type: 'local',
-        basePath: provider.getBasePath(),
-        maxSizeBytes: provider.getMaxSizeBytes()
-      };
+    const base = { id: provider.getId(), name: provider.getName(), tier: provider.getTier() };
+    if (!(provider instanceof LocalStorageProvider)) {
+      return { ...base, type: 'external' };
     }
-
-    return base;
-  }
-
-  private serializeBucket(bucket: Bucket, bucketChunkIds: Map<string, string>): ManifestBucket {
-    const chunkIds = bucket.getChunks().map((chunk) => {
-      bucketChunkIds.set(chunk.id, bucket.getId());
-      return chunk.id;
-    });
-
+    const absolute = path.resolve(provider.getBasePath());
+    const relative = path.relative(path.resolve(this.basePath), absolute);
+    const isInside = relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
     return {
-      config: bucket.getConfig(),
-      chunkIds,
-      subBuckets: Array.from(bucket.getSubBuckets().values()).map((subBucket) => this.serializeBucket(subBucket, bucketChunkIds))
+      ...base,
+      type: 'local',
+      basePath: isInside ? relative : absolute,
+      maxSizeBytes: provider.getMaxSizeBytes(),
     };
   }
 
-  private async loadManifest(): Promise<void> {
-    let manifest: MemoryManifest;
+  private async restoreManifest(manifest: MemoryManifest): Promise<void> {
+    this.ledger.restore(manifest.governanceReceipts ?? []);
+    this.profiles.restore(
+      manifest.profileMemories ?? [],
+      (manifest.userProfiles ?? []).map(({ profile }) => profile).filter(Boolean),
+      manifest.profilePrivacy
+    );
+    for (const entry of manifest.pendingErasures ?? []) {
+      if (entry.kind === 'overwrite') this.queueOverwrite(entry.tombstone);
+      else this.queueBlobRemoval(entry.location);
+    }
+    // Older versions kept a second copy of each profile with a provider. Nothing
+    // reads it, and erasing the profile did not reach it.
+    for (const { location } of manifest.userProfiles ?? []) {
+      if (location) this.queueBlobRemoval(location);
+    }
 
+    const bucketIds = new Map<string, string>();
+    const restoreBucket = (entry: ManifestBucket): Bucket => {
+      entry.chunkIds?.forEach(id => bucketIds.set(id, entry.config.id));
+      const bucket = new Bucket(entry.config, undefined, this.onBucketChange);
+      entry.subBuckets?.forEach(child => bucket.addExistingSubBucket(restoreBucket(child)));
+      return bucket;
+    };
+    for (const entry of manifest.buckets ?? []) {
+      const bucket = restoreBucket(entry);
+      this.rootBuckets.set(bucket.getId(), bucket);
+      this.buckets.set(bucket.getId(), bucket);
+    }
+
+    for (const { id, bucketId, location, metadata, memory } of manifest.chunks ?? []) {
+      this.records.set(id, { location, bucketId: bucketId ?? bucketIds.get(id), metadata, memory });
+    }
+    await this.restoreRecords(Array.from(this.records));
+  }
+
+  private async restoreFromProvider(providerId: string): Promise<void> {
+    await this.restoreRecords(Array.from(this.records).filter(([, { location }]) => location.providerId === providerId));
+    this.changed();
+  }
+
+  /** Load the chunks that belong to a bucket, in order, reading several at a time. */
+  private async restoreRecords(records: Array<[string, ChunkRecord]>): Promise<void> {
+    for (let start = 0; start < records.length; start += RESTORE_CONCURRENCY) {
+      const loads = records
+        .slice(start, start + RESTORE_CONCURRENCY)
+        .map(([id, record]) => ({ id, record, chunk: this.loadRecord(id, record) }));
+      for (const { id, record, chunk } of loads) {
+        this.placeRestored(id, record, await chunk);
+      }
+    }
+  }
+
+  private async restoreRecord(id: string, record: ChunkRecord): Promise<void> {
+    this.placeRestored(id, record, await this.loadRecord(id, record));
+  }
+
+  /** Read a record's chunk if it belongs in a bucket; note the reason if that fails. */
+  private async loadRecord(id: string, record: ChunkRecord): Promise<Chunk | undefined> {
+    if (this.pendingErasures.has(id)) return undefined;
     try {
-      const manifestData = await fs.readFile(this.manifestPath, 'utf-8');
-      manifest = JSON.parse(manifestData) as MemoryManifest;
-    } catch (error: any) {
-      if (error?.code === 'ENOENT') {
-        return;
+      if (!this.buckets.has(record.bucketId ?? '')) {
+        await this.connectedProvider(record.location.providerId);
+        delete record.unhealthyReason;
+        return undefined;
       }
-      console.warn(`Failed to load memory manifest; starting without persisted metadata: ${error}`);
-      return;
-    }
-
-    if (!manifest || manifest.version !== 1) {
-      console.warn('Unsupported memory manifest version; starting without persisted metadata');
-      return;
-    }
-
-    await this.restoreManifestProviders(manifest.providers || []);
-
-    const restoredBuckets = new Map<string, Bucket>();
-    const rootBuckets = new Map<string, Bucket>();
-    for (const manifestBucket of manifest.buckets || []) {
-      const bucket = this.deserializeBucket(manifestBucket, restoredBuckets);
-      rootBuckets.set(bucket.getId(), bucket);
-    }
-
-    this.rootBuckets = rootBuckets;
-    this.chunkLocations.clear();
-    this.unhealthyChunkLocations.clear();
-
-    const bucketChunkIds = new Map<string, string>();
-    for (const manifestBucket of manifest.buckets || []) {
-      this.collectManifestBucketChunkIds(manifestBucket, bucketChunkIds);
-    }
-
-    for (const manifestChunk of manifest.chunks || []) {
-      const chunkBucketId = manifestChunk.bucketId || bucketChunkIds.get(manifestChunk.id);
-      const bucket = chunkBucketId ? restoredBuckets.get(chunkBucketId) : undefined;
-      await this.restoreManifestChunk(manifestChunk, bucket);
-    }
-
-    this.restoreProfileMemories(manifest.profileMemories || [], manifest.userProfiles || []);
-    this.governanceReceipts = manifest.governanceReceipts || [];
-  }
-
-  private restoreProfileMemories(profileMemories: ProfileMemory[], userProfiles: ManifestUserProfile[]): void {
-    this.safetyProfileMemories.clear();
-    for (const memory of profileMemories) {
-      this.safetyProfileMemories.set(memory.id, memory);
-    }
-
-    this.profileMemories.clear();
-    this.profileLocations.clear();
-    for (const entry of userProfiles) {
-      if (!entry?.profile) {
-        continue;
-      }
-      this.profileMemories.set(entry.profile.id, entry.profile);
-      if (entry.location) {
-        this.profileLocations.set(entry.profile.id, entry.location);
-      }
-    }
-  }
-
-  private async restoreManifestProviders(providers: ManifestProvider[]): Promise<void> {
-    for (const provider of providers) {
-      if (this.storageProviders.has(provider.id)) {
-        continue;
-      }
-
-      if (provider.type === 'local' && provider.basePath) {
-        const localProvider = new LocalStorageProvider(provider.basePath, {
-          id: provider.id,
-          name: provider.name,
-          maxSizeBytes: provider.maxSizeBytes,
-        });
-        await localProvider.connect();
-        this.storageProviders.set(provider.id, localProvider);
-      }
-    }
-  }
-
-  private deserializeBucket(manifestBucket: ManifestBucket, allBuckets: Map<string, Bucket>): Bucket {
-    const bucket = new Bucket(manifestBucket.config, undefined, (event) => this.onBucketChange(event));
-    allBuckets.set(bucket.getId(), bucket);
-
-    for (const manifestSubBucket of manifestBucket.subBuckets || []) {
-      const subBucket = this.deserializeBucket(manifestSubBucket, allBuckets);
-      bucket.addExistingSubBucket(subBucket);
-    }
-
-    return bucket;
-  }
-
-  private collectManifestBucketChunkIds(manifestBucket: ManifestBucket, bucketChunkIds: Map<string, string>): void {
-    for (const chunkId of manifestBucket.chunkIds || []) {
-      bucketChunkIds.set(chunkId, manifestBucket.config.id);
-    }
-
-    for (const subBucket of manifestBucket.subBuckets || []) {
-      this.collectManifestBucketChunkIds(subBucket, bucketChunkIds);
-    }
-  }
-
-  private async restoreManifestChunk(manifestChunk: ManifestChunk, bucket?: Bucket): Promise<void> {
-    const location = manifestChunk.location;
-    const provider = this.storageProviders.get(location.providerId);
-
-    if (!provider) {
-      this.markChunkUnhealthy(manifestChunk.id, location, `Storage provider not found for ID: ${location.providerId}`);
-      return;
-    }
-
-    try {
-      if (!(await provider.isConnected())) {
-        this.markChunkUnhealthy(manifestChunk.id, location, `Storage provider ${location.providerId} is not connected`);
-        return;
-      }
-
-      if (!(await provider.exists(location))) {
-        this.markChunkUnhealthy(manifestChunk.id, location, 'Stored chunk file is missing');
-        return;
-      }
-
-      const serializedChunk = await provider.retrieve(location);
-      const chunk = JSON.parse(serializedChunk.toString('utf-8')) as Chunk;
-
-      this.chunkLocations.set(manifestChunk.id, location);
-      if (bucket) {
-        bucket.addChunk(chunk);
-      }
+      const chunk = await this.readBlob(id, record.location);
+      delete record.unhealthyReason;
+      return chunk;
     } catch (error) {
-      this.markChunkUnhealthy(manifestChunk.id, location, `Failed to restore chunk: ${error}`);
+      record.unhealthyReason = messageOf(error);
+      return undefined;
     }
   }
 
-  private markChunkUnhealthy(chunkId: string, location: ChunkLocation, reason: string): void {
-    this.chunkLocations.delete(chunkId);
-    this.unhealthyChunkLocations.set(chunkId, { location, reason });
+  private placeRestored(id: string, record: ChunkRecord, loaded: Chunk | undefined): void {
+    if (this.records.get(id) !== record || this.liveChunk(id)) return;
+    const pending = this.pendingErasures.get(id);
+    let chunk = pending?.kind === 'overwrite' ? cloneChunk(pending.tombstone) : loaded;
+    const bucket = this.buckets.get(record.bucketId ?? '');
+    if (!chunk || !bucket) return;
+
+    try {
+      if (isTombstone(chunk) && hasResidualContent(chunk)) {
+        // Written by an older version that left content in the metadata.
+        chunk = redactChunk(chunk);
+        this.queueOverwrite(chunk);
+      }
+      if (record.memory && !isTombstone(chunk)) chunk.memory = record.memory;
+      bucket.addChunk(chunk);
+      const live = bucket.liveChunk(id)!;
+      live.metadata.hash = integrityVerifier.calculateChunkHash(live);
+    } catch (error) {
+      record.unhealthyReason = messageOf(error);
+    }
   }
+}
+
+function serializeBucket(bucket: Bucket, chunkIds: Map<string, string[]>): ManifestBucket {
+  return {
+    config: bucket.getConfig(),
+    chunkIds: chunkIds.get(bucket.getId()) ?? [],
+    subBuckets: Array.from(bucket.getSubBuckets().values(), child => serializeBucket(child, chunkIds)),
+  };
+}
+
+function withoutBucketFilters(query: MemoryQuery): MemoryQuery {
+  const { bucket: _bucket, bucketId: _bucketId, bucketName: _bucketName, ...facets } = query;
+  return facets;
+}
+
+/** Delete a blob, treating "was not there" as done and anything else as failure. */
+async function deleteBlob(provider: StorageProvider, location: ChunkLocation): Promise<void> {
+  if (!(await provider.delete(location)) && await provider.exists(location)) {
+    throw new Error(`Storage provider ${provider.getId()} did not delete the content`);
+  }
+}
+
+/** Run a task per item, a few at a time. The task must handle its own errors. */
+async function forEachLimit<T>(items: T[], task: (item: T) => Promise<void>, limit = 8): Promise<void> {
+  const queue = items.values();
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (const item of queue) await task(item);
+  }));
+}
+
+function serializeChunk(chunk: Chunk): Buffer {
+  return Buffer.from(JSON.stringify(chunk));
+}
+
+/** What a provider may keep beside the content: identifiers only, never text. */
+function blobMetadata(chunk: Chunk): Record<string, unknown> {
+  return { id: chunk.id, hash: chunk.metadata.hash };
+}
+
+function sameLocation(a: ChunkLocation, b: ChunkLocation): boolean {
+  return a.providerId === b.providerId && a.key === b.key;
+}
+
+/** A stable string for any stored value, to hash or fingerprint. */
+function contentOf(value: unknown): string {
+  return typeof value === 'string' ? value : canonicalize(value);
+}
+
+function isOnHold({ metadata }: ChunkRecord): boolean {
+  return metadata !== undefined && isOnLegalHold({ metadata } as Chunk) && !isTombstone({ metadata } as Chunk);
+}
+
+function isErasedRecord({ metadata }: ChunkRecord): boolean {
+  return metadata !== undefined && isTombstone({ metadata } as Chunk);
+}
+
+function statusOf(record: Chunk | ProfileMemory | UserProfileMemory): string | undefined {
+  return 'metadata' in record ? record.metadata.deletionStatus : record.deletionStatus;
+}
+
+function neutralName(bucket: Bucket): string {
+  return `erased-${bucket.getId().slice(0, 8)}`;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -75,8 +75,10 @@ over existing vectors plus a query-side parser hook. No new storage, no grammar
 engine. Directly extracts the paper's most practical idea.
 
 Shipped in `src/core/NegationAwareRetrieval.ts`:
-- `parseNegation()` — lightweight, clause-local negation-scope parser (cues:
-  `not`, `no`, `without`, `never`, `n't` contractions, …).
+- `parseNegation()` — lightweight, clause-local parser for *exclusions*: "without
+  X", "hotels not near X", "I don't like X". A negation that describes a problem or
+  gives an instruction ("why can't I log in", "don't forget X") is about X, so such
+  queries keep their plain embedding.
 - `orthogonalNegation()` — Widdows orthogonal negation: Gram-Schmidt the negated
   directions, then project the query onto their orthogonal complement.
 - `buildNegationAwareQueryVector()` — orchestration; returns exactly

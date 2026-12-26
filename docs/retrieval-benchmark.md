@@ -2,8 +2,8 @@
 
 This benchmark compares the exact flat cosine search used by
 [`src/core/VectorStore.ts`](../src/core/VectorStore.ts) against an approximate
-HNSW index ([`hnswlib-node`](https://www.npmjs.com/package/hnswlib-node), already
-a project dependency) on synthetic random unit vectors.
+HNSW index ([`hnswlib-node`](https://www.npmjs.com/package/hnswlib-node), an
+optional dependency of this project) on synthetic random unit vectors.
 
 It reports, at increasing corpus sizes:
 
@@ -20,8 +20,17 @@ seed for reproducibility.
 npm install
 npm run bench:retrieval
 # or with custom parameters:
-node scripts/retrieval-benchmark.mjs --sizes 1000,10000,100000 --dim 128 --k 10 --queries 200
+npm run bench:retrieval -- --sizes 1000,10000,100000 --dim 128 --k 10 --queries 200
 ```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--sizes` | `1000,10000,100000` | Corpus sizes, comma-separated |
+| `--dim` | `128` | Dimensions of the vectors |
+| `--k` | `10` | Neighbors per query |
+| `--queries` | `200` | Queries per corpus size |
+| `--seed` | `1337` | Seed of the random vectors |
+| `--ef-search` | `100` | Candidates HNSW examines per query |
 
 ## Methodology
 
@@ -32,6 +41,8 @@ node scripts/retrieval-benchmark.mjs --sizes 1000,10000,100000 --dim 128 --k 10 
   recall ground truth.
 - **HNSW index:** `hnswlib-node` cosine space with `M=16`,
   `efConstruction=200`, `efSearch=100`.
+- **Build time:** the time spent inserting vectors into the HNSW index. The
+  committed run below also counted generating the vectors, a small part of it.
 - **Latency:** wall-clock per query via `process.hrtime.bigint()`; p50/p95 over
   the full query set.
 - **recall@k:** `|HNSW topk ∩ flat topk| / k`, averaged over all queries.
@@ -62,9 +73,8 @@ Measured run (committed numbers are from this exact configuration):
   the true top-k as N grows. Real embedding distributions are far more clustered
   and recover substantially higher recall at the same settings.
 - **Recall is tunable.** Raising `efSearch` (and `M`/`efConstruction`) trades
-  latency for recall. Re-run with, e.g.,
-  `node scripts/retrieval-benchmark.mjs --sizes 100000 --queries 200` after
-  bumping `HNSW_EF_SEARCH` in the script to explore the curve.
+  latency for recall. Explore the curve with, e.g.,
+  `npm run bench:retrieval -- --sizes 100000 --ef-search 400`.
 
 Numbers are hardware- and parameter-dependent; re-run on your target machine for
 representative figures.
