@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'util';
 import {
   DeletionStatus,
   ProfileMemory,
@@ -9,7 +10,8 @@ import {
   UserProfileSnippet,
 } from './types.js';
 import { clonePlain, definedProps } from './ChunkUtils.js';
-import { assertValidExpiry, defaultRetentionFields, isTombstone } from '../utils/MemorySafety.js';
+import { tokenize, isStopWord } from '../categorization/utils/TextAnalyzer.js';
+import { assertValidExpiry, defaultRetentionFields, isExpired, isOnLegalHold, isTombstone } from '../utils/MemorySafety.js';
 
 export type ProfileMemoryInput =
   Omit<ProfileMemory, 'id' | 'createdAt' | 'updatedAt' | 'retentionPolicy' | 'sensitivity' | 'deletionStatus'>
@@ -22,6 +24,14 @@ const FIELD_CATEGORIES: UserProfileMemoryFieldCategory[] = [
   'behavioralPatterns',
 ];
 
+/** What a query may call each category, to ask for all of it. */
+const CATEGORY_WORDS: Record<UserProfileMemoryFieldCategory, string[]> = {
+  preferences: ['preference', 'preferences'],
+  interests: ['interest', 'interests'],
+  emotionalState: ['emotional', 'emotions', 'mood'],
+  behavioralPatterns: ['habit', 'habits', 'routine', 'behavior', 'behaviour'],
+};
+
 /**
  * Profile memories: hand-authored key/value facts and profiles inferred from
  * episodes (see ADR 0001). Held in memory and persisted through the manifest.
@@ -32,12 +42,23 @@ export class ProfileStore {
   private privacy: UserProfilePrivacySettings = { enabled: true, disabledFields: [], disabledFieldKeys: [] };
   private privacyWasSet = false;
 
-  /** Create or update a fact. Saving over an erased fact makes it active again. */
+  /** Whether anything was given to this instance rather than restored. Only meaningful before `restore`. */
+  public hasUnsavedState(): boolean {
+    return this.facts.size > 0 || this.profiles.size > 0 || this.privacyWasSet;
+  }
+
+  /**
+   * Create a fact, or update the one with the given `id`. Saving over an erased
+   * fact makes it active again; the value of one on legal hold cannot be replaced.
+   */
   public upsertFact(input: ProfileMemoryInput): ProfileMemory {
     assertValidExpiry(input.expiresAt);
     const existing = input.id ? this.facts.get(input.id) : undefined;
     const previous = existing && !isTombstone(existing) ? existing : undefined;
     const given = definedProps(clonePlain(input)) as ProfileMemoryInput;
+    if (previous && isOnLegalHold(previous) && given.value !== undefined && !isDeepStrictEqual(given.value, previous.value)) {
+      throw new Error(`Profile fact ${previous.id} is on legal hold and its value cannot be replaced`);
+    }
     const now = new Date().toISOString();
 
     const fact: ProfileMemory = {
@@ -65,11 +86,12 @@ export class ProfileStore {
     return clonePlain(allowed);
   }
 
-  /** Profiles that are not deleted, filtered by the current privacy settings. */
+  /** Profiles that are neither deleted nor expired, as far as the privacy settings allow. */
   public getProfiles(userId?: string): UserProfileMemory[] {
+    if (!this.privacy.enabled) return [];
     return Array.from(this.profiles.values())
       .filter(profile => userId === undefined || profile.userId === userId)
-      .filter(profile => profile.deletionStatus !== DeletionStatus.DELETED)
+      .filter(profile => profile.deletionStatus !== DeletionStatus.DELETED && !isExpired(profile))
       .map(profile => this.applyPrivacy(profile));
   }
 
@@ -96,24 +118,30 @@ export class ProfileStore {
     }
   }
 
-  /** The profile facts most relevant to a query, for inclusion in agent context. */
+  /**
+   * The profile facts most relevant to a query, for inclusion in agent context.
+   * Facts of another user are never included: without a `userId`, only those
+   * extracted without one are.
+   */
   public getSnippets(query: string, options: {
     userId?: string;
     maxSnippets?: number;
     minConfidence?: number;
   } = {}): UserProfileSnippet[] {
-    if (!this.privacy.enabled) return [];
-
     const minConfidence = options.minConfidence ?? 0.5;
-    const terms = new Set(
-      query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(term => term.length > 2 || /[^\x00-\x7f]/.test(term))
-    );
+    const terms = new Set(tokenize(query).filter(term => !isStopWord(term)));
+    const seen = new Set<string>();
 
-    return this.getProfiles(options.userId)
-      .filter(profile => !isTombstone(profile))
+    return this.getProfiles()
+      .filter(profile => profile.userId === options.userId && !isTombstone(profile))
       .flatMap(profile => fieldsOf(profile).map(field => ({ profile, field, score: scoreField(field, terms) })))
       .filter(({ field, score }) => field.confidence >= minConfidence && score > 0)
       .sort((a, b) => b.score - a.score || b.field.confidence - a.field.confidence)
+      // The same fact is extracted anew each time it is stated.
+      .filter(({ field: { category, key, value } }) => {
+        const fact = JSON.stringify([category, key, value]);
+        return !seen.has(fact) && seen.add(fact);
+      })
       .slice(0, options.maxSnippets ?? 5)
       .map(({ profile, field }) => ({
         profileId: profile.id,
@@ -151,9 +179,8 @@ function fieldsOf(profile: UserProfileMemory): UserProfileMemoryField[] {
 
 /** Relevance of a field to the query terms; 0 when none of them match. */
 function scoreField(field: UserProfileMemoryField, terms: Set<string>): number {
-  if (terms.size === 0) return field.confidence;
-  const searchable = `${field.category} ${field.key} ${field.value}`.toLowerCase();
-  const matches = Array.from(terms).filter(term => searchable.includes(term)).length;
+  const words = new Set([...CATEGORY_WORDS[field.category], ...tokenize(field.value)]);
+  const matches = Array.from(terms).filter(term => words.has(term)).length;
   return matches === 0 ? 0 : matches / terms.size + field.confidence * 0.1;
 }
 

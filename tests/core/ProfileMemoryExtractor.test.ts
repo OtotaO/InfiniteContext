@@ -56,6 +56,60 @@ describe('ProfileMemoryExtractor', () => {
     expect(values('I like tea, what should I try next?')).toEqual(['tea']);
   });
 
+  it.each([
+    // Quoted
+    'Translate to French: "I love you, and I always will"',
+    'He wrote: "I like cheating on my wife. I always lie."',
+    "Say 'Honestly, I don't like wine. I love beer' in Dutch",
+    '“Well, I love it.\n\n“And I always sing.”',
+    'The letter begins "Dear Tom, I love the plan',
+    '> Well, I always lose at poker\nHow should I reply?',
+    'What does this do?\n```\n// TODO\nI need coffee\n```',
+    // Introduced by a colon
+    'Translate to French:\nI love lanterns',
+    'Reply to this mail: Hi Ann, I need a refund',
+    // Reported, negated or made up
+    'My wife says I always lie.',
+    'My sister thinks I am anxious',
+    'She says I nag and I always snore.',
+    'It is not true that I always drink.',
+    'I never said I like tea.',
+    'I do not think I need surgery',
+    'I ask not because I love spiders',
+    'He acts as though I love golf',
+    'Pretend I love spiders.',
+    'Imagine you are a pirate and I love gold.',
+    'What if I prefer tea and I like jazz',
+    // Instructions, or nothing to remember
+    'I want you to write a poem.',
+    'I like it. I love that! I need this',
+  ])('does not take for a fact: %j', content => {
+    expect(values(content)).toEqual([]);
+  });
+
+  it.each([
+    ['Hi, I prefer tea', ['tea']],
+    ['Hey there I like tea', ['tea']],
+    ['Honestly I like tea', ['tea']],
+    ['When I travel, I prefer trains', ['trains']],
+    ['Recommend a book because I love mysteries', ['mysteries']],
+    ['I like my job and I love my garden', ['my job', 'my garden']],
+    ['I want tea but I usually drink water', ['tea', 'drink water']],
+    ['I need help with taxes', ['help with taxes']],
+    ['About me:\n- I like tea\n* I study law\n1. I need rest', ['tea', 'rest', 'law']],
+    ['I love "The Wire"', ['The Wire']],
+    ['I love the song "You and I"', ['the song "You and I']],
+    ['He said "stop". I like silence.', ['silence']],
+    ['I own a 27" screen. I like the Jones\' dog, and I love Rock \'n\' Roll', ["the Jones' dog", "Rock 'n' Roll"]],
+  ])('still finds what the user states: %j', (content, expected) => {
+    expect(values(content)).toEqual(expected);
+  });
+
+  it('keeps the evidence as written', () => {
+    const profile = new ProfileMemoryExtractor().extractProfileMemory({ content: 'I love the song "My Lantern".' });
+    expect(profile?.preferences[0].evidence).toBe('I love the song "My Lantern".');
+  });
+
   it('understands curly apostrophes', () => {
     expect(values('I’m interested in chess')).toEqual(['chess']);
     expect(values('I’m anxious today')).toEqual(['anxious']);

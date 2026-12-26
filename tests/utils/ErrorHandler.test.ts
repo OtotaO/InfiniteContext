@@ -111,8 +111,8 @@ describe('ErrorHandler', () => {
         path: '/some/file',
         content: SECRET,
         nested: { prompt: SECRET, output: [SECRET], arguments: [SECRET], refresh_token: SECRET, maxTokens: 7 },
-        embedding: [0.1, 0.2],
-        coordinates: Array.from({ length: 64 }, () => 0.123),
+        embedding: [0.98765, 0.2],
+        coordinates: Array.from({ length: 64 }, () => 0.98765),
         size: 5n,
         circular,
         error: httpError,
@@ -121,7 +121,7 @@ describe('ErrorHandler', () => {
     const text = await readFile(logFile, 'utf-8');
     expect(text).not.toContain(SECRET);
     expect(stderr).not.toContain(SECRET);
-    expect(text).not.toContain('0.1');
+    expect(text).not.toContain('0.98765');
     expect((await lastEntry()).details).toMatchObject({
       path: '/some/file',
       nested: { maxTokens: 7 },
@@ -147,6 +147,35 @@ describe('ErrorHandler', () => {
     expect(seen[2].message).toBe('text');
   });
 
+  it('accepts errors that cannot be changed or read', async () => {
+    const seen: InfiniteContextError[] = [];
+    const listener = (error: InfiniteContextError) => void seen.push(error);
+    errorHandler.addErrorListener(listener);
+    const frozen = Object.freeze(new StorageError('frozen', { code: 'FROZEN', recoverable: true, details: { path: '/a' } }));
+    expect(errorHandler.handleError(frozen, { step: 'save' })).toBe(true);
+    expect(frozen.details).toEqual({ path: '/a' });
+    expect(await lastEntry()).toMatchObject({
+      name: 'StorageError', message: 'frozen', code: 'FROZEN', stack: expect.any(String), details: { path: '/a', step: 'save' },
+    });
+    expect(seen[0]).toBeInstanceOf(StorageError);
+
+    const { proxy, revoke } = Proxy.revocable(new Error('gone'), {});
+    revoke();
+    const unreadable = [Error, StorageError].map((Kind) =>
+      Object.defineProperty(new Kind('hidden'), 'message', { get() { throw new Error('getter'); } }));
+    for (const error of [...unreadable, proxy]) {
+      expect(errorHandler.handleError(error, { step: 'save' })).toBe(false);
+      expect(await lastEntry()).toMatchObject({ code: ErrorCodes.UNKNOWN_ERROR, message: 'An error that cannot be read was thrown' });
+      expect(seen.at(-1)!.details).toEqual({ step: 'save' });
+    }
+    errorHandler.removeErrorListener(listener);
+
+    const failing = () => { throw unreadable[0]; };
+    errorHandler.addErrorListener(failing);
+    expect(errorHandler.handleError(new Error('original'))).toBe(false);
+    errorHandler.removeErrorListener(failing);
+  });
+
   it('contains failing listeners, sync and async', async () => {
     const failing = [
       () => { throw new Error('sync listener'); },
@@ -166,6 +195,11 @@ describe('ErrorHandler', () => {
       expect(await length).toBe(3);
       const counter = { step: 2, add: withErrorHandling(async function (this: { step: number }, n: number) { return this.step + n; }) };
       expect(await counter.add(3)).toBe(5);
+    });
+
+    it('rethrows a frozen error unchanged', async () => {
+      const failure = Object.freeze(new StorageError('frozen'));
+      await expect(withErrorHandling(() => { throw failure; })()).rejects.toBe(failure);
     });
 
     it('rethrows recoverable errors too, without logging the arguments', async () => {

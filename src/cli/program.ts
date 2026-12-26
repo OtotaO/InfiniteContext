@@ -30,8 +30,10 @@ export type CliContext = Pick<
   | 'importChunks'
   | 'createBackup'
   | 'listBackups'
+  | 'findLatestBackup'
   | 'recoverFromBackup'
   | 'verifyGovernanceReceipts'
+  | 'getUnhealthyChunks'
 >;
 
 export interface CliContextSettings {
@@ -65,6 +67,8 @@ export interface CliDependencies {
 const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
 const SIGNAL_EXIT_CODES: Record<InterruptSignal, number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const BYTES_PER_MB = 1024 * 1024;
+/** How many unreadable memories a warning explains one by one. */
+const MAX_REASONS = 3;
 
 /** Whether a command can work without an OpenAI API key. */
 type KeyUse = 'required' | 'optional' | 'unused';
@@ -151,7 +155,7 @@ function withFilters(command: Command): Command {
 // ---------------------------------------------------------------------------
 
 /** Stored text must not be able to drive the terminal it is printed on. */
-function printable(text: unknown): string {
+export function printable(text: unknown): string {
   return String(text ?? '').replace(/[^\P{Cc}\n\t]/gu, '');
 }
 
@@ -179,11 +183,14 @@ function messageOf(error: unknown): string {
 // ---------------------------------------------------------------------------
 
 export class CliSession {
+  /** The data directory in use, once it is reserved. */
+  public basePath = '';
   /** Ends the run early, saving state first. Set by {@link runCli}. */
   public interrupt: (signal: InterruptSignal) => void = () => {};
   private context?: CliContext;
   private unlock?: () => Promise<void>;
   private closing?: Promise<void>;
+  private finishing?: { what: string; operation: Promise<unknown> };
 
   constructor(private readonly deps: CliDependencies) {}
 
@@ -202,7 +209,17 @@ export class CliSession {
     // Only a loaded context is closed: there is nothing to save in one that
     // failed to load.
     this.context = context;
+    this.warnAboutUnreadable(context);
     return context;
+  }
+
+  /** The library leaves out what it cannot read; the user has to know. */
+  private warnAboutUnreadable(context: CliContext): void {
+    const unreadable = context.getUnhealthyChunks();
+    if (unreadable.length === 0) return;
+    this.note(`Warning: ${count(unreadable.length, 'memory')} cannot be read:`);
+    for (const { reason } of unreadable.slice(0, MAX_REASONS)) this.note(`  ${printable(reason)}`);
+    if (unreadable.length > MAX_REASONS) this.note(`  and ${unreadable.length - MAX_REASONS} more`);
   }
 
   /** Reserve the data directory without reading the store, which may be damaged. */
@@ -217,6 +234,7 @@ export class CliSession {
       globals.basePath || env.INFINITE_CONTEXT_BASE_PATH || env.STORAGE_BASE_PATH || '~/.infinite-context'
     );
     this.unlock = await this.deps.lock(basePath);
+    this.basePath = basePath;
     return this.deps.createContext({
       basePath,
       embeddingModel: globals.embeddingModel || env.INFINITE_CONTEXT_EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL,
@@ -225,10 +243,30 @@ export class CliSession {
     });
   }
 
+  /**
+   * Run something that leaves private copies or a half-replaced store behind
+   * when it is cut off: an interrupted run finishes it before it ends.
+   */
+  public async finish<T>(what: string, start: () => Promise<T>): Promise<T> {
+    if (this.closing) throw new Error(`Interrupted before the ${what}.`);
+    const operation = start();
+    this.finishing = { what, operation };
+    try {
+      return await operation;
+    } finally {
+      this.finishing = undefined;
+    }
+  }
+
   /** Write everything that is pending and release the store. Idempotent. */
   public close(): Promise<void> {
     this.closing ??= (async () => {
       try {
+        if (this.finishing) {
+          const { what, operation } = this.finishing;
+          this.note(`Finishing the ${what} first; interrupt again to end it by force.`);
+          await operation.catch((error: unknown) => this.note(`Error: ${messageOf(error)}`));
+        }
         await this.context?.shutdown();
       } finally {
         await this.unlock?.();
@@ -361,9 +399,14 @@ const INTERACTIVE_HELP = `Commands:
   exit               Leave (also Ctrl-D)
 Text may be wrapped in quotes to keep leading and trailing spaces.`;
 
-/** Drop one pair of quotes around the whole text, leaving inner ones alone. */
+/**
+ * Drop one pair of quotes around the whole text, leaving inner ones alone.
+ *
+ * In `"Yes" means "no"` the outer quotes are no pair: the first one is closed
+ * within the text, by a quote after a word and before a space or punctuation.
+ */
 function unquote(text: string): string {
-  const quoted = /^(["'])(.*)\1$/su.exec(text);
+  const quoted = /^(["'])(?!(?:(?!\1).)*(?<=\S)\1(?!\1)[^\p{L}\p{N}])(.*)\1$/su.exec(text);
   return quoted ? quoted[2] : text;
 }
 
@@ -461,6 +504,8 @@ export function buildProgram(deps: CliDependencies, session = new CliSession(dep
   // Subcommands copy these settings when they are created, so they come first.
   program
     .exitOverride()
+    // `--tags work, old` must not erase everything tagged "work".
+    .allowExcessArguments(false)
     .configureOutput({
       writeOut: (text) => deps.stdout.write(text),
       writeErr: (text) => deps.stderr.write(text),
@@ -582,11 +627,13 @@ export function buildProgram(deps: CliDependencies, session = new CliSession(dep
     .option('--max-backups <number>', 'Remove the oldest backups beyond this number', integer(1))
     .action(async (options) => {
       const context = await open('unused');
-      const backup = await context.createBackup({
+      const backup = await session.finish('backup', () => context.createBackup({
         ...(options.output ? { backupPath: resolveDirectory(options.output) } : {}),
         maxBackups: options.maxBackups,
-      });
+      }));
       session.out(`Backup created: ${backup.id}`);
+      const missing = backup.stats.missingChunkCount;
+      if (missing > 0) session.note(`Warning: the backup lacks ${count(missing, 'memory')} whose files are missing.`);
     });
 
   program
@@ -609,18 +656,20 @@ export function buildProgram(deps: CliDependencies, session = new CliSession(dep
     .action(async (backupId: string | undefined, options) => {
       // A store that is too damaged to load is a reason to restore it.
       const context = await session.openUnloaded(program.opts(), 'unused');
-      const restored = await context.recoverFromBackup({
-        ...(backupId ? { backupId } : {}),
-        ...(options.from ? { backupPath: resolveDirectory(options.from) } : {}),
+      const backupPath = options.from ? resolveDirectory(options.from) : undefined;
+      const chosen = backupId ?? (await context.findLatestBackup(backupPath)).id;
+      const restored = await session.finish('restore', () => context.recoverFromBackup({
+        backupId: chosen,
+        ...(backupPath ? { backupPath } : {}),
         overwriteExisting: Boolean(options.overwrite),
       }).catch((error: unknown) => {
         if (error instanceof Error && error.message.includes('overwriteExisting')) {
           throw new Error('There is already data here. Use --overwrite to replace it.', { cause: error });
         }
         throw error;
-      });
+      }));
       if (!restored) throw new Error('The backup could not be restored.');
-      session.out('Backup restored.');
+      session.out(`Backup restored: ${printable(chosen)}`);
     });
 
   withFilters(program.command('export').description('Export memories to a file'))
@@ -637,14 +686,17 @@ export function buildProgram(deps: CliDependencies, session = new CliSession(dep
       const context = await open('unused');
       // exportMemories is the governed read: it records what was disclosed.
       const { chunks, profileMemories, userProfiles } = context.exportMemories(memoryQuery(options));
-      const result = await context.exportChunks(chunks, {
+      const result = await session.finish('export', () => context.exportChunks(chunks, {
         ...target,
         includeEmbeddings: options.embeddings,
         includeSummaries: options.summaries,
-      });
+      }));
       session.out(`Exported ${count(result.count, 'chunk')} to ${result.path}`);
       const profiles = profileMemories.length + userProfiles.length;
       if (profiles > 0) session.note(`Not included: ${count(profiles, 'profile memory')}; the file formats hold chunks only.`);
+      // Whether the filters would have matched them is unknown.
+      const unreadable = context.getUnhealthyChunks().length;
+      if (unreadable > 0) throw new Error(`The export may be incomplete: ${count(unreadable, 'memory')} could not be read.`);
     });
 
   program
@@ -735,12 +787,12 @@ export async function runCli(args: string[], deps: CliDependencies): Promise<num
     try {
       await program.parseAsync(args, { from: 'user' });
     } catch (error) {
-      if (interruptedBy) return SIGNAL_EXIT_CODES[interruptedBy];
+      if (interruptedBy) return interrupted;
       // Commander has already printed its own errors.
       if (!(error instanceof CommanderError)) session.note(`Error: ${messageOf(error)}`);
       return close(error instanceof CommanderError ? error.exitCode : 1);
     }
-    return close(interruptedBy ? SIGNAL_EXIT_CODES[interruptedBy] : 0);
+    return interruptedBy ? interrupted : close(0);
   };
 
   try {

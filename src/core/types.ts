@@ -162,17 +162,6 @@ export interface Chunk {
   hierarchy?: HierarchyPointer;
 }
 
-export interface HierarchicalMemoryRecord {
-  id: string;
-  level: HierarchyLevel;
-  label: string;
-  embedding: Vector;
-  metadata: Record<string, unknown>;
-  parentId?: string;
-  childIds: string[];
-  chunk?: Chunk;
-}
-
 export interface SearchResult {
   chunk: Chunk;
   score: number;
@@ -229,14 +218,6 @@ export enum StorageTier {
   EXTENDED = 4
 }
 
-export interface StorageProviderInfo {
-  id: string;
-  name: string;
-  tier: StorageTier;
-  isConnected: boolean;
-  quota: StorageQuota;
-}
-
 export interface ChunkLocation {
   providerId: string;
   key: string;
@@ -255,6 +236,8 @@ export interface BucketConfig {
    * chosen by the caller, so it is replaced once that content is erased.
    */
   nameIsDerived?: boolean;
+  /** Holds the episodes of one memory trace: part of its parent, not a category of its own. */
+  isTrace?: boolean;
 }
 
 /**
@@ -293,6 +276,8 @@ export interface UserProfileMemory {
   createdAt: string;
   updatedAt: string;
   lastObservedAt: string;
+  /** The expiry of the memory it was extracted from. */
+  expiresAt?: string;
   // Governance tombstones, so extracted profiles answer to the same
   // redact/delete/export pipeline as chunks and manual profile facts.
   deletionStatus?: DeletionStatus | string;

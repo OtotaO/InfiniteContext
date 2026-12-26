@@ -13,7 +13,7 @@ InfiniteContext is a TypeScript library and command line. It keeps memories in a
 - **Governance**: redact, delete, export and list by user, domain, bucket, tag or sensitivity; legal hold and expiry; signed, tamper-evident receipts.
 - **User profiles**: hand-written facts and facts extracted from what a user said, with privacy settings.
 - **Storage providers**: local filesystem and Google Drive built in; add your own.
-- **Summaries** at three levels of detail, by an LLM or extractively without one.
+- **Summaries** at three levels of detail on request, by an LLM or extractively without one.
 - **Backup and recovery**, import and export (JSON, JSONL, CSV), integrity checks, usage monitoring.
 
 ## Installation
@@ -70,7 +70,7 @@ const context = new InfiniteContext({
 });
 ```
 
-`llmClient` likewise accepts any client with OpenAI's `chat.completions.create`. Without an LLM, summaries are extracted from the text.
+`llmClient` likewise accepts any client with OpenAI's `chat.completions.create`. It writes the summaries of `context.summarize()`; those kept with a stored memory are always extracted from its text.
 
 ### Erasing memories
 

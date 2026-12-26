@@ -2,7 +2,9 @@ import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { ChunkLocation, StorageQuota, StorageTier, Vector } from '../../src/core/types.js';
+import { Bucket } from '../../src/core/Bucket.js';
+import { MemoryManager } from '../../src/core/MemoryManager.js';
+import { Chunk, ChunkLocation, StorageQuota, StorageTier, Vector } from '../../src/core/types.js';
 import { StorageProvider } from '../../src/providers/StorageProvider.js';
 
 /** Run a test in a temporary directory that is removed afterwards. */
@@ -21,7 +23,12 @@ export async function readTree(dir: string): Promise<Map<string, string>> {
   for (const entry of await fs.readdir(dir, { withFileTypes: true, recursive: true })) {
     if (!entry.isFile()) continue;
     const file = path.join(entry.parentPath ?? entry.path, entry.name);
-    files.set(path.relative(dir, file), await fs.readFile(file, 'utf8'));
+    try {
+      files.set(path.relative(dir, file), await fs.readFile(file, 'utf8'));
+    } catch (error) {
+      // A temporary file that a background save has renamed meanwhile.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
   return files;
 }
@@ -85,4 +92,29 @@ export class FakeProvider implements StorageProvider {
   }
 
   contents(): string { return Array.from(this.blobs.values()).join('\n'); }
+}
+
+export function createManager(basePath: string, ...providers: FakeProvider[]): MemoryManager {
+  const manager = new MemoryManager({ basePath, embeddingFunction: embedWords });
+  providers.forEach(provider => manager.addStorageProvider(provider));
+  return manager;
+}
+
+export async function open(basePath: string, ...providers: FakeProvider[]): Promise<MemoryManager> {
+  const manager = createManager(basePath, ...providers);
+  await manager.initialize();
+  return manager;
+}
+
+/** Store a new chunk, by default in the first bucket. */
+export async function remember(
+  manager: MemoryManager,
+  content: string,
+  metadata: Partial<Chunk['metadata']> = {},
+  options: { bucket?: Bucket; tier?: StorageTier } = {}
+): Promise<Chunk> {
+  const bucket = options.bucket
+    ?? Array.from(manager.getBuckets().values())[0]
+    ?? manager.createBucket({ name: 'notes', domain: 'general' });
+  return manager.addAndStoreChunk(bucket, await manager.createChunk(content, metadata), options.tier);
 }

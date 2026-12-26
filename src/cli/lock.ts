@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { constants, promises as fs } from 'fs';
+import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { ensurePrivateDir, isNotFound, PRIVATE_FILE_MODE, removeFile } from '../utils/FileUtils.js';
@@ -13,6 +13,9 @@ interface Owner {
   id: string;
 }
 
+/** IDs of the locks that this process holds or waits for. */
+const ownIds = new Set<string>();
+
 /**
  * Keep other command line runs away from a data directory while this one uses
  * it. A store belongs to one process at a time: two that write to it would each
@@ -25,23 +28,31 @@ export async function lockDirectory(directory: string, waitMs = 10_000): Promise
   await ensurePrivateDir(directory);
   const lockPath = path.join(directory, LOCK_FILE);
   const own: Owner = { pid: process.pid, host: os.hostname(), id: randomUUID() };
-  const deadline = Date.now() + waitMs;
+  // Known before the file exists, or a concurrent call would take it for stale.
+  ownIds.add(own.id);
+  try {
+    await acquire(directory, lockPath, own, Date.now() + waitMs);
+  } catch (error) {
+    ownIds.delete(own.id);
+    throw error;
+  }
+  return async () => {
+    if ((await readOwner(lockPath))?.id === own.id) await removeFile(lockPath);
+    ownIds.delete(own.id);
+  };
+}
 
-  for (;;) {
-    if (await create(lockPath, own)) {
-      return async () => {
-        if ((await readOwner(lockPath))?.id === own.id) await removeFile(lockPath);
-      };
-    }
+async function acquire(directory: string, lockPath: string, own: Owner, deadline: number): Promise<void> {
+  const takeoverPath = `${lockPath}.takeover`;
+  while (!(await create(lockPath, own))) {
     const owner = await readOwner(lockPath);
-    if (owner && isGone(owner)) {
-      await discard(lockPath, owner);
-      continue;
-    }
+    const gone = owner && isGone(owner);
+    if (gone && (await discard(lockPath, takeoverPath, owner, own))) continue;
     if (Date.now() >= deadline) {
       throw new Error(
         `Another infinite-context command is using ${directory}${owner ? ` (process ${owner.pid} on ${owner.host})` : ''}. ` +
-          `Wait for it to end. If it no longer runs, delete ${lockPath}.`
+          // A dead lock is only still there if the run that was removing it died too.
+          `Wait for it to end. If it no longer runs, delete ${lockPath}${gone ? ` and ${takeoverPath}` : ''}.`
       );
     }
     await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
@@ -69,8 +80,11 @@ async function readOwner(lockPath: string): Promise<Owner | undefined> {
   }
 }
 
-function isGone({ pid, host }: Owner): boolean {
+function isGone({ pid, host, id }: Owner): boolean {
   if (host !== os.hostname()) return false;
+  // Not a lock of this process: an earlier one had the same number, as the main
+  // process of a restarted container does.
+  if (pid === process.pid) return !ownIds.has(id);
   try {
     process.kill(pid, 0);
     return false;
@@ -80,18 +94,19 @@ function isGone({ pid, host }: Owner): boolean {
   }
 }
 
-/** Remove the lock of a process that is gone, unless someone else already did. */
-async function discard(lockPath: string, gone: Owner): Promise<void> {
-  const aside = `${lockPath}.${randomUUID()}`;
+/**
+ * Remove the lock of a process that is gone. Only the run that holds the
+ * takeover file may do that, so the lock cannot be replaced by a live one
+ * between the check and the removal.
+ *
+ * @returns False if another run is at it
+ */
+async function discard(lockPath: string, takeoverPath: string, gone: Owner, own: Owner): Promise<boolean> {
+  if (!(await create(takeoverPath, own))) return false;
   try {
-    await fs.rename(lockPath, aside);
-  } catch (error) {
-    if (isNotFound(error)) return;
-    throw error;
+    if ((await readOwner(lockPath))?.id === gone.id) await removeFile(lockPath);
+  } finally {
+    await removeFile(takeoverPath);
   }
-  if ((await readOwner(aside))?.id !== gone.id) {
-    // A new owner took the lock in the meantime: give it back.
-    await fs.copyFile(aside, lockPath, constants.COPYFILE_EXCL).catch(() => {});
-  }
-  await fs.rm(aside, { force: true });
+  return true;
 }

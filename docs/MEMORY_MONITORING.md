@@ -21,7 +21,7 @@ await context.initialize({
 | `domainGrowthThresholdPercent` | 50 | a domain grew by more since the previous check |
 | `monitoringIntervalMs` | 60000 | time between checks |
 
-Settings outside their valid range throw a `ConfigurationError`. The timer does not keep the process alive.
+Settings outside their valid range throw a `ConfigurationError`, before the store is opened. Without `enableMemoryMonitoring` they apply to `checkMemory()` only. The timer does not keep the process alive.
 
 ## Alerts
 
@@ -48,4 +48,4 @@ for (const alert of context.getMemoryAlerts()) {
 
 Sizes estimate the text, embeddings and metadata held in memory. Deleted memories are not counted.
 
-`MemoryManager` offers the same, with `startMemoryMonitoring(config?)`, `stopMemoryMonitoring()`, `addAlertHandler` and `removeAlertHandler`.
+`MemoryManager` offers the same, with `configureMemoryMonitoring(config)`, `startMemoryMonitoring(config?)`, `stopMemoryMonitoring()`, `addAlertHandler` and `removeAlertHandler`.

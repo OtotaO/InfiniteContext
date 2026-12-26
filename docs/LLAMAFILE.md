@@ -91,18 +91,38 @@ directory. An interactive session holds it until it ends. The lock does not cove
 your own programs that use the library: do not run commands on a directory that
 such a program has open.
 
+The lock of a command that was killed is taken over, if it ran on the same host.
+Two containers that share a directory need different host names.
+
 ### Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | The command did what it was asked to do |
+| 0 | The command did what it was asked to do, perhaps with warnings |
 | 1 | It failed; the reason is on standard error |
 | 129, 130, 143 | It was interrupted by a hangup, Ctrl-C or a termination signal |
 
 Pending changes are saved before the program ends, also after a failure or an
-interruption.
+interruption. A backup, restore or export that is already running is finished
+first. Interrupting again ends the program at once. A restore ended that way can
+leave copies of memories in directories named `pre-recovery-*`, in the data
+directory and its `storage` directory, which may be the only ones: see that
+nothing is missing before you delete them.
+
+### Warnings
+
+Problems that a command gets past are printed on standard error as `Warning: ...`:
+
+- memories whose file is missing or damaged, or whose storage provider is not
+  available to the command line. No command shows or exports them, but `redact`
+  and `delete` erase them;
+- backups that cannot be read, which `backups` and `restore` skip;
+- old backups and temporary copies that could not be removed.
 
 ### Storing and finding memories
+
+Put text and values with spaces in quotes. Surplus words are an error: `--tags
+work, old` is refused, `--tags "work, old"` and `--tags work,old` are not.
 
 ```bash
 infinite-context store "The meeting moved to Tuesday." --bucket work --domain planning --tags meeting,calendar
@@ -169,7 +189,9 @@ report how many memories match, and exit with code 1.
   kept, and the command exits with code 1 after erasing the others.
 - `-y, --yes`: confirm
 
-Backups and exported files made earlier still contain what they contained.
+Backups and exported files made earlier still contain what they contained, and so
+do the `pre-recovery-*` directories of a restore that was
+[ended by force](#exit-codes).
 
 `verify` checks the chain of signed receipts that these operations leave.
 
@@ -187,7 +209,10 @@ infinite-context restore --overwrite
 - `backups`: lists them; `--from <dir>` reads another directory.
 - `restore [backup-id]`: restores the given backup, or the most recent one.
   `--from <dir>` reads another directory. A store that holds data is only
-  replaced with `--overwrite`, which discards everything stored since.
+  replaced with `--overwrite`, which discards everything stored since. The most
+  recent backup is the newest readable one of this data directory. If the directory
+  has none of it and it is not clear which other one is meant, give an ID. The command prints the ID of
+  the backup it restored: check it if there was a warning about a skipped one.
 
 ### Export and import
 
@@ -204,7 +229,9 @@ filters above, and:
 - `--no-embeddings`, `--no-summaries`: leave them out
 
 An export holds chunks only, not profile memories. It is recorded with a
-governance receipt.
+governance receipt. If some memories cannot be read, the file is written without
+them and the command exits with code 1, also if the filters would not have
+selected them.
 
 `import <file>` reads such a file:
 
@@ -234,8 +261,9 @@ Content stored with ID: 5d0c4b8e-...
 > exit
 ```
 
-Everything after the command is its text; there are no options. Quotes around the
-whole text are removed. Ctrl-D and `exit` leave.
+Everything after the command is its text; there are no options. One pair of quotes
+around the whole text is removed; `"Yes" means "no"` is kept as it is. Ctrl-D and
+`exit` leave.
 
 Commands can also be piped in. They run in order, and the exit code is 1 if any
 of them failed:
@@ -254,3 +282,6 @@ printf 'store First note\nstats\n' | infinite-context interactive
   `.env` file in the directory you run the command from.
 - **"Found 0 results"**: lower `--min-score`, and check that you use the same
   data directory and embedding model as when storing.
+- **"Too many arguments"**: put text or values with spaces in quotes.
+- **"Another infinite-context command is using ..."**: wait for it to end. If none
+  is running, delete the files that the message names.

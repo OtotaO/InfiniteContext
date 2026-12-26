@@ -99,9 +99,19 @@ not reach the storage layer. The first fix closes that gap.
   opposite of its topic.
 - Creating a bucket or adding a provider before `initialize()` could overwrite the
   store with an empty one.
+- Words of an erased prompt lived on as the name of the bucket it was filed in.
+- Chunks added to a bucket directly were never stored.
+- Stored copies were deleted or replaced before the manifest that listed them was
+  saved, so a full disk could lose a memory.
+- A copy of a chunk taken before its erasure, or an import, could bring the content
+  back; content on legal hold could be overwritten.
+- Moving a sub-bucket left it under its old parent too.
+- Profile snippets without a `userId` came from every user.
 
 ## Open
 
+- A crash between writing a chunk and saving the manifest can leave its file behind,
+  unlisted ([limits](ARCHITECTURE.md#limits)).
 - Content, backups and exports are not encrypted.
 - Removing the newest receipts is not detectable from the store alone.
 - The manifest is rewritten as a whole on every change, which limits very large

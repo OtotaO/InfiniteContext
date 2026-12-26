@@ -95,6 +95,8 @@ npm run build
 npm test
 ```
 
+Without the Xcode Command Line Tools, the tests of the HNSW index are skipped.
+
 ## Basic Usage
 
 ### Running the Command Line

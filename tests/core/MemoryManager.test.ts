@@ -1,36 +1,11 @@
 import { promises as fs } from 'fs';
 import path from 'path';
-import { Bucket } from '../../src/core/Bucket.js';
 import { MemoryManager } from '../../src/core/MemoryManager.js';
-import { Chunk, RetentionPolicy, StorageTier } from '../../src/core/types.js';
+import { RetentionPolicy, StorageTier } from '../../src/core/types.js';
 import { REDACTED_TEXT } from '../../src/utils/MemorySafety.js';
-import { embedWords, FakeProvider, filesContaining, withTempDir } from './helpers.js';
+import { createManager, FakeProvider, filesContaining, open, remember, withTempDir } from './helpers.js';
 
 const PAST = '2020-01-01T00:00:00.000Z';
-
-function createManager(basePath: string, ...providers: FakeProvider[]): MemoryManager {
-  const manager = new MemoryManager({ basePath, embeddingFunction: embedWords });
-  providers.forEach(provider => manager.addStorageProvider(provider));
-  return manager;
-}
-
-async function open(basePath: string, ...providers: FakeProvider[]): Promise<MemoryManager> {
-  const manager = createManager(basePath, ...providers);
-  await manager.initialize();
-  return manager;
-}
-
-async function remember(
-  manager: MemoryManager,
-  content: string,
-  metadata: Partial<Chunk['metadata']> = {},
-  options: { bucket?: Bucket; tier?: StorageTier } = {}
-): Promise<Chunk> {
-  const bucket = options.bucket
-    ?? Array.from(manager.getBuckets().values())[0]
-    ?? manager.createBucket({ name: 'notes', domain: 'general' });
-  return manager.addAndStoreChunk(bucket, await manager.createChunk(content, metadata), options.tier);
-}
 
 const contentsOf = (manager: MemoryManager): string[] =>
   manager.listMemories({ includeDeleted: true, includeExpired: true }).chunks.map(({ content }) => content);
@@ -106,6 +81,7 @@ describe('storing and restoring', () => {
     const before = await manager.storeChunk(chunk);
     Object.assign(chunk, { content: 'alpha revised wording', summaries: [] });
     expect(await manager.storeChunk(chunk)).toEqual(before);
+    await manager.flush();
     expect(await filesContaining(dir, 'original wording')).toEqual([]);
     expect((await manager.retrieveChunk(chunk.id)).content).toBe('alpha revised wording');
     expect(contentsOf(manager)).toEqual(['alpha revised wording']);

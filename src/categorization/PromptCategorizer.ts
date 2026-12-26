@@ -101,9 +101,23 @@ export class PromptCategorizer {
    * @param buckets - Root buckets; defaults to those of the bucket source
    */
   public async updateCategories(buckets: Map<string, Bucket> = this.bucketSource.getBuckets()): Promise<void> {
-    const previousKeys = new Map(this.categories.map(category => [category.id, category.key]));
-    this.categories = Array.from(buckets.values()).flatMap(bucket => this.categoriesFromRoot(bucket));
+    this.replaceCategories(Array.from(buckets.values()).flatMap(bucket => this.categoriesFromRoot(bucket)));
     this.initialized = true;
+  }
+
+  /**
+   * Take up a category bucket that has just been created, without going through
+   * the content of all others. Does nothing before {@link initialize}.
+   */
+  public addCategory(bucket: Bucket): void {
+    if (!this.initialized) return;
+    const others = this.categories.filter(({ id }) => id !== bucket.getId());
+    this.replaceCategories([...others, this.toCategory(bucket, this.usableChunks(bucket, true))]);
+  }
+
+  private replaceCategories(categories: CategoryMetadata[]): void {
+    const previousKeys = new Map(this.categories.map(category => [category.id, category.key]));
+    this.categories = categories;
     this.invalidate();
 
     // Feedback may name a category that has only now appeared, or one whose
@@ -198,7 +212,7 @@ export class PromptCategorizer {
   }
 
   private toResult(category: CategoryMetadata, confidence: number, strategy: string): CategorizationResult {
-    return { bucketName: category.name, bucketDomain: category.domain, confidence, strategy };
+    return { bucketId: category.id, bucketName: category.name, bucketDomain: category.domain, confidence, strategy };
   }
 
   /** The best match per category over the strategies that had to run. */
@@ -245,11 +259,14 @@ export class PromptCategorizer {
   /**
    * Categories live at two levels: a root bucket holding content directly is one,
    * and so is each bucket right below a root, together with the traces under it.
-   * A root that only groups other buckets is a domain, not a category.
+   * A trace directly below a root is content of that root. A root that only groups
+   * other buckets is a domain, not a category.
    */
   private categoriesFromRoot(root: Bucket): CategoryMetadata[] {
-    const subBuckets = Array.from(root.getSubBuckets().values());
-    const direct = this.usableChunks(root, false);
+    const children = Array.from(root.getSubBuckets().values());
+    const traces = children.filter(isTraceBucket);
+    const subBuckets = children.filter(bucket => !isTraceBucket(bucket));
+    const direct = [root, ...traces].flatMap(bucket => this.usableChunks(bucket, bucket !== root));
     const categories = direct.length > 0 || subBuckets.length === 0 ? [this.toCategory(root, direct)] : [];
 
     for (const bucket of subBuckets) {
@@ -283,6 +300,11 @@ export class PromptCategorizer {
       confidence: { ...this.thresholds },
     };
   }
+}
+
+/** Stores written before traces were marked tell them by the description they were created with. */
+function isTraceBucket(bucket: Bucket): boolean {
+  return bucket.isTrace() || bucket.getDescription() === `Memory trace: ${bucket.getName()}`;
 }
 
 /** The user's words in a chunk, without the labels of the stored episode template. */

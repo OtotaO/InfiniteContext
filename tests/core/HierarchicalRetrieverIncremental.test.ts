@@ -1,5 +1,6 @@
 import { HierarchicalRetriever } from '../../src/core/HierarchicalRetriever.js';
-import { Chunk } from '../../src/core/types.js';
+import { Chunk, DeletionStatus } from '../../src/core/types.js';
+import { itWithHnsw } from '../hnsw.js';
 
 const DIM = 12;
 
@@ -64,7 +65,7 @@ describe('HierarchicalRetriever incremental addChunk', () => {
     expect(retriever.addChunk(makeChunk(3))).toBe(false);
   });
 
-  it('keeps an existing ANN graph in sync across incremental appends', async () => {
+  itWithHnsw('keeps an existing ANN graph in sync across incremental appends', async () => {
     // Build a retriever over a large single trace so the ANN graphs exist...
     const base = Array.from({ length: 8 }, (_, i) => {
       const c = makeChunk(i);
@@ -92,5 +93,67 @@ describe('HierarchicalRetriever incremental addChunk', () => {
     target[(10 * 5 + 1) % DIM] = 0.4;
     const hit = retriever.flatSearch(target, 3).results[0];
     expect(hit.chunk.id).toBe('c10');
+  });
+
+  describe('when a graph becomes mostly holes', () => {
+    // Every version has an embedding of its own, unlike those of makeChunk.
+    const version = (i: number, n: number): Chunk => ({
+      ...makeChunk(i),
+      embedding: Array.from({ length: DIM }, (_, d) => Math.sin(1 + i + 7 * n + d * d)),
+    });
+    const build = async () => {
+      const retriever = new HierarchicalRetriever(Array.from({ length: 10 }, (_, i) => version(i, 0)), { annThreshold: 4 });
+      await retriever.ready();
+      expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
+      return retriever;
+    };
+
+    itWithHnsw('asks for a rebuild after enough replaced embeddings', async () => {
+      const retriever = await build();
+      const healthy = Array.from({ length: 12 }, (_, n) => retriever.addChunk(version(0, n + 1)));
+      expect(healthy.slice(0, 9)).toEqual(Array(9).fill(true));
+      expect(healthy).toContain(false);
+      // The last version is found even if the caller keeps this retriever.
+      expect(retriever.flatSearch(version(0, 12).embedding, 1).results[0].score).toBeCloseTo(1);
+    });
+
+    itWithHnsw('asks for a rebuild when most chunks are erased', async () => {
+      const retriever = await build();
+      const healthy = Array.from({ length: 10 }, (_, i) => {
+        const erased = version(i, 0);
+        erased.metadata.deletionStatus = DeletionStatus.REDACTED;
+        return retriever.addChunk(erased);
+      });
+      expect(healthy.slice(0, 5)).toEqual(Array(5).fill(true));
+      expect(healthy.slice(5)).toEqual(Array(5).fill(false));
+    });
+
+    itWithHnsw('does not leave holes when only metadata changes', async () => {
+      const retriever = await build();
+      for (let n = 0; n < 50; n++) {
+        expect(retriever.addChunk({ ...version(0, 0), content: `edit ${n}` })).toBe(true);
+      }
+      expect(retriever.flatSearch(version(0, 0).embedding, 1).results[0].chunk.content).toBe('edit 49');
+    });
+
+    itWithHnsw('rebuilds by itself when most chunks expire', async () => {
+      const expiresAt = new Date(Date.now() + 60_000).toISOString();
+      const chunks = Array.from({ length: 14 }, (_, i) => {
+        const chunk = version(i, 0);
+        return i < 5 ? chunk : { ...chunk, metadata: { ...chunk.metadata, expiresAt } };
+      });
+      const retriever = new HierarchicalRetriever(chunks, { annThreshold: 4 });
+      await retriever.ready();
+      jest.useFakeTimers({ now: Date.now() + 120_000, doNotFake: ['setImmediate', 'nextTick'] });
+      try {
+        expect(retriever.flatSearch(version(7, 0).embedding, 20).results).toHaveLength(5);
+        expect(retriever.usesApproximateEpisodeIndex()).toBe(false);
+        await retriever.ready();
+        expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
+        expect(retriever.flatSearch(version(3, 0).embedding, 20).results).toHaveLength(5);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { promises as fs } from 'fs';
+import { promises as fs, Stats } from 'fs';
 import path from 'path';
 import {
   BucketConfig,
@@ -12,7 +12,7 @@ import {
   UserProfilePrivacySettings,
 } from './types.js';
 import type { GovernanceReceipt } from '../governance/GovernanceReceipts.js';
-import { ensurePrivateDir, isNotFound, writeFileAtomic } from '../utils/FileUtils.js';
+import { ensurePrivateDir, isNotFound, isTempFileName, removeFile, writeFileAtomic } from '../utils/FileUtils.js';
 
 export interface ManifestProvider {
   id: string;
@@ -117,6 +117,8 @@ export class ManifestStore {
     if (!manifest || typeof manifest !== 'object' || manifest.version !== 1) {
       throw new Error(`Memory manifest ${this.filePath} has an unsupported version; it was left untouched.`);
     }
+    // Only now: beside a damaged manifest such a copy may be the only good one.
+    await this.removeLeftovers();
     return manifest;
   }
 
@@ -141,26 +143,54 @@ export class ManifestStore {
     }
   }
 
+  /** Remove copies of the manifest left by writes that a crash interrupted. */
+  private async removeLeftovers(): Promise<void> {
+    for (const name of await fs.readdir(this.basePath)) {
+      if (name === 'manifest.json.tmp' || (name.startsWith('manifest.json') && isTempFileName(name))) {
+        await removeFile(path.join(this.basePath, name));
+      }
+    }
+  }
+
+  /** Reject if another process has replaced the manifest. */
+  public async assertCurrent(): Promise<void> {
+    // Take turns with writes: a manifest being replaced here is not foreign.
+    while (this.writing) await this.writing.catch(() => { /* Reported to whoever saved. */ });
+    this.writing = this.verify().finally(() => {
+      this.writing = undefined;
+    });
+    await this.writing;
+  }
+
   private async write(): Promise<void> {
     await ensurePrivateDir(this.basePath);
+    await this.verify();
+    const revision = this.revision;
+    await writeFileAtomic(this.filePath, JSON.stringify(this.snapshot()), stats => {
+      this.fingerprint = fingerprintOf(stats);
+    });
+    this.fingerprint = await this.currentFingerprint();
+    this.savedRevision = revision;
+  }
+
+  private async verify(): Promise<void> {
     if ((await this.currentFingerprint()) !== this.fingerprint) {
       throw new Error(
         `Memory store ${this.basePath} was changed by another process; this instance is out of date and cannot save. Only one process may use a store at a time.`
       );
     }
-    const revision = this.revision;
-    await writeFileAtomic(this.filePath, JSON.stringify(this.snapshot()));
-    this.fingerprint = await this.currentFingerprint();
-    this.savedRevision = revision;
   }
 
   private async currentFingerprint(): Promise<string | undefined> {
     try {
-      const { ino, size, mtimeMs } = await fs.stat(this.filePath);
-      return `${ino}:${size}:${mtimeMs}`;
+      return fingerprintOf(await fs.stat(this.filePath));
     } catch (error) {
       if (isNotFound(error)) return undefined;
       throw error;
     }
   }
+}
+
+function fingerprintOf({ ino, size, mtimeMs }: Stats): string {
+  return `${ino}:${size}:${mtimeMs}`;
 }

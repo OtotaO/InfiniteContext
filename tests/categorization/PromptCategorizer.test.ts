@@ -53,6 +53,49 @@ describe('PromptCategorizer categories', () => {
     expect(named(categorizer, 'software').keywords).toEqual(['release', 'checklist']);
   });
 
+  describe('traces directly below a root', () => {
+    const rootWithTraces = (marker: { isTrace?: boolean; description?: string }, name = 'recipes') => {
+      const root = makeBucket(name, 'home');
+      const trace = root.addSubBucket({ name: 'chat-1', domain: 'home', ...marker });
+      trace.addChunk(makeEpisode('stir risotto broth', 'slowly', [1, 0, 0]));
+      return { root, trace };
+    };
+
+    it('are content of the root, not categories', async () => {
+      const { root } = rootWithTraces({ isTrace: true });
+      root.addChunk(makeChunk('Knead sourdough dough', [0, 1, 0]));
+      const categorizer = await create(bucketSource(root));
+
+      expect(categorizer.getCategories().map(({ id }) => id)).toEqual([root.getId()]);
+      const [recipes] = categorizer.getCategories();
+      expect(recipes.keywords).toEqual(expect.arrayContaining(['sourdough', 'risotto']));
+      expect(recipes.examplePrompts).toEqual(['stir risotto broth']);
+      expect(await categorizer.categorize('risotto broth', '')).toMatchObject({ bucketId: root.getId(), bucketName: 'recipes' });
+    });
+
+    it('make a category of a root without content of its own', async () => {
+      const { root } = rootWithTraces({ isTrace: true });
+      const categorizer = await create(bucketSource(root));
+      expect(categorizer.getCategories().map(({ key }) => key)).toEqual(['recipes/home']);
+      expect((await categorizer.categorize('stir risotto broth', '')).bucketName).toBe('recipes');
+    });
+
+    it('stand beside real categories', async () => {
+      const { root } = rootWithTraces({ isTrace: true });
+      root.addSubBucket({ name: 'cleaning', domain: 'home' }).addChunk(makeChunk('Vacuum carpets'));
+      const categorizer = await create(bucketSource(root));
+      expect(categorizer.getCategories().map(({ name }) => name)).toEqual(['recipes', 'cleaning']);
+      expect(named(categorizer, 'recipes').keywords).not.toContain('vacuum');
+    });
+
+    it('are recognized in stores written before traces were marked', async () => {
+      const old = rootWithTraces({ description: 'Memory trace: chat-1' }).root;
+      const described = rootWithTraces({ description: 'Memory trace: how we stir' }, 'cooking').root;
+      const categorizer = await create(bucketSource(old, described));
+      expect(categorizer.getCategories().map(({ name }) => name)).toEqual(['recipes', 'chat-1']);
+    });
+  });
+
   it('never learns the labels of the episode template', async () => {
     const withMetadata = makeEpisode('robot story', 'once upon a time');
     const legacy = makeChunk('Prompt: python generators\n\nOutput: use yield');
@@ -92,6 +135,20 @@ describe('PromptCategorizer categories', () => {
     expect(named(categorizer, 'writing')).toMatchObject({
       keywords: [], patterns: [], representativeEmbeddings: [], examplePrompts: [],
     });
+  });
+
+  it('takes up a new bucket alone, with the traces in it', async () => {
+    const known = makeBucket('garden', 'a', [makeChunk('orchid compost')]);
+    const categorizer = await create(bucketSource(known));
+    const added = makeBucket('recipes', 'home');
+    added.addSubBucket({ name: 'chat-1', domain: 'home', isTrace: true }).addChunk(makeEpisode('stir risotto broth', 'slowly'));
+    known.addChunk(makeChunk('tulip'));
+    categorizer.addCategory(added);
+    categorizer.addCategory(added);
+
+    expect(categorizer.getCategories().map(({ id }) => id)).toEqual([known.getId(), added.getId()]);
+    expect(named(categorizer, 'garden').keywords).not.toContain('tulip');
+    expect(await categorizer.categorize('stir risotto broth', '')).toMatchObject({ bucketId: added.getId() });
   });
 
   it('follows added and removed buckets, from the source or passed in', async () => {
@@ -135,6 +192,15 @@ describe('PromptCategorizer.categorize', () => {
     // Equal under a 32-bit string hash.
     await categorizer.categorize('Aa orchid', '');
     expect((await categorizer.categorize('BB orchid', '')).strategy).toBe('keyword');
+  });
+
+  it('names the matched bucket by ID, also from the cache, and none without a match', async () => {
+    const garden = makeBucket('garden', 'a', [makeChunk('orchid compost', [1, 0, 0])]);
+    const categorizer = await create(bucketSource(garden, makeBucket('garden', 'a')));
+    for (const strategy of ['keyword', 'cache']) {
+      expect(await categorizer.categorize('orchid compost', '')).toMatchObject({ bucketId: garden.getId(), strategy });
+    }
+    expect(await categorizer.categorize('ledger', '')).not.toHaveProperty('bucketId');
   });
 
   it('drops cached results on update', async () => {

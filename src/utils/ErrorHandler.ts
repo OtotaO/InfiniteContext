@@ -276,8 +276,7 @@ export class ErrorHandler {
    * @returns Whether the error is marked recoverable
    */
   public handleError(error: unknown, context?: Record<string, unknown>): boolean {
-    const converted = this.convertError(error, context);
-    this.logError(converted);
+    const converted = this.record(error, context);
     this.notifyListeners(converted);
     return converted.recoverable;
   }
@@ -294,12 +293,35 @@ export class ErrorHandler {
     return true;
   }
 
+  /** Convert and log anything that was thrown. */
+  private record(error: unknown, context?: Record<string, unknown>): InfiniteContextError {
+    try {
+      const converted = this.convertError(error, context);
+      this.logError(converted);
+      return converted;
+    } catch {
+      // A proxy, or an error with throwing getters.
+      const converted = new InfiniteContextError('An error that cannot be read was thrown', {
+        code: ErrorCodes.UNKNOWN_ERROR,
+        details: context,
+        cause: error,
+      });
+      this.logError(converted);
+      return converted;
+    }
+  }
+
   private convertError(error: unknown, context?: Record<string, unknown>): InfiniteContextError {
     if (error instanceof InfiniteContextError) {
-      if (context) {
-        error.details = { ...error.details, ...context };
+      if (!context) return error;
+      const details = { ...error.details, ...context };
+      try {
+        error.details = details;
+        return error;
+      } catch {
+        // A frozen error stays as it is: report one that inherits all the rest.
+        return Object.create(error, { details: { value: details, enumerable: true } }) as InfiniteContextError;
       }
-      return error;
     }
     const message = isError(error)
       ? error.message
@@ -359,7 +381,7 @@ export class ErrorHandler {
   }
 
   private notifyListeners(error: InfiniteContextError): void {
-    const report = (failure: unknown) => this.logError(this.convertError(failure, { source: 'error listener' }));
+    const report = (failure: unknown) => void this.record(failure, { source: 'error listener' });
     for (const listener of [...this.errorListeners]) {
       try {
         // A listener may be async; its rejection must not go unhandled.

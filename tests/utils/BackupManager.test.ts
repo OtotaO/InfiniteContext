@@ -6,7 +6,7 @@ import { MemoryManager } from '../../src/core/MemoryManager.js';
 import { Chunk } from '../../src/core/types.js';
 import {
   BackupMetadata,
-  createBackup,
+  createBackup, findLatestBackup,
   deleteBackup,
   listBackups,
   recoverFromBackup,
@@ -233,6 +233,17 @@ describe('bucket selection', () => {
     expect(manifest.userProfiles).toHaveLength(1);
   });
 
+  it('leaves chunks that are in no bucket out of an inclusion only', async () => {
+    await writeStore({ chunks: { a: 'in a', b: 'in b', u: 'unfiled' }, buckets: [bucket('a', ['a']), bucket('b', ['b'])] });
+    const kept = async (selection: object) => {
+      const { id } = await createBackup({ basePath: store, ...selection });
+      return (await readManifest(path.join(backups, id))).chunks.map((entry: { id: string }) => entry.id);
+    };
+    expect(await kept({ excludeBuckets: ['b'] })).toEqual(['a', 'u']);
+    expect(await kept({ excludeBuckets: ['no such bucket'] })).toEqual(['a', 'b', 'u']);
+    expect(await kept({ includeBuckets: ['a'] })).toEqual(['a']);
+  });
+
   it('rejects unknown buckets, and partial recovery over existing data', async () => {
     await nested();
     await expect(createBackup({ basePath: store, includeBuckets: ['a', 'typo'] })).rejects.toThrow('No such bucket: typo');
@@ -352,6 +363,27 @@ describe('recoverFromBackup', () => {
     expect(await fs.readdir(path.join(target, recovered.providers[1].basePath))).toEqual([key]);
   });
 
+  it('puts the blobs of each local provider where the caller says', async () => {
+    const key = randomUUID();
+    const second = path.join(root, 'second');
+    await writeStore({
+      extra: {
+        providers: [{ id: 'second', name: 'Second', tier: 1, type: 'local', basePath: second }],
+        chunks: [{ id: 'c3', location: { providerId: 'second', key }, healthy: true }],
+      },
+    });
+    await fs.mkdir(second);
+    await fs.writeFile(path.join(second, key), JSON.stringify(chunk('c3', 'third')));
+    await createBackup({ basePath: store });
+
+    const target = path.join(root, 'target');
+    const configured = path.join(root, 'configured');
+    await recoverFromBackup({ backupPath: backups, targetPath: target, localStoragePaths: { second: configured } });
+    expect(await fs.readdir(configured)).toEqual([key]);
+    expect((await readManifest(target)).providers).toMatchObject([{ id: 'second', basePath: configured }]);
+    expect(await fs.readdir(target)).not.toContain('storage-0');
+  });
+
   it('asks for the storage directory of a store that uses a custom one', async () => {
     const storageDir = path.join(root, 'custom');
     await writeStore({ storageDir });
@@ -379,6 +411,162 @@ describe('recoverFromBackup', () => {
     );
   });
 
+  describe('with a local provider added after the backup', () => {
+    let archive: string;
+    let before: Record<string, string>;
+    const provider = () => ({ id: 'archive', name: 'Archive', tier: 1, type: 'local', basePath: archive });
+    const names = { chunk: randomUUID(), erased: randomUUID(), removed: randomUUID(), profile: randomUUID() };
+    const recover = (options: object = {}) => recoverFromBackup({ targetPath: store, overwriteExisting: true, ...options });
+    const at = (key: string) => ({ providerId: 'archive', key });
+
+    beforeEach(async () => {
+      archive = path.join(root, 'archive');
+      await writeStore();
+      before = await snapshot(store);
+      await createBackup({ basePath: store });
+
+      await fs.mkdir(archive);
+      for (const [id, key] of Object.entries(names)) {
+        await fs.writeFile(path.join(archive, key), JSON.stringify(chunk(id, `archived ${id}`)));
+      }
+      const manifest = await readManifest(store);
+      manifest.providers.push(provider());
+      manifest.chunks.push(
+        { id: 'chunk', location: at(names.chunk), healthy: true },
+        { id: 'erased', location: at(names.erased), healthy: true }
+      );
+      manifest.userProfiles = [{ profile: { id: 'u' }, location: at(names.profile) }];
+      manifest.pendingErasures = [
+        { kind: 'overwrite', chunkId: 'erased', tombstone: deleteChunkMarker(chunk('erased', 'archived erased')) },
+        { kind: 'remove', location: at(names.removed) },
+      ];
+      await fs.writeFile(path.join(store, 'manifest.json'), JSON.stringify(manifest));
+    });
+
+    it('removes everything the replaced store kept there, and nothing else', async () => {
+      const foreign = randomUUID();
+      await fs.writeFile(path.join(archive, foreign), 'of another store');
+      await recover();
+      expect(await snapshot(archive)).toEqual({ [foreign]: 'of another store' });
+      expect(await snapshot(store)).toEqual(before);
+    });
+
+    it('keeps what it removes on request', async () => {
+      await recover({ keepReplacedData: true });
+      const [kept, ...others] = await fs.readdir(archive);
+      expect(others).toEqual([]);
+      expect((await fs.readdir(path.join(archive, kept, 'previous'))).sort()).toEqual(Object.values(names).sort());
+    });
+
+    it('looks for the blobs where the caller says', async () => {
+      const moved = path.join(root, 'moved');
+      await fs.rename(archive, moved);
+      await recover({ localStoragePaths: { archive: moved } });
+      expect(await fs.readdir(moved)).toEqual([]);
+      expect(await fs.readdir(root)).not.toContain('archive');
+    });
+
+    it('leaves the removal to the recovered store when the directory is unavailable', async () => {
+      const unmounted = path.join(root, 'unmounted');
+      await fs.rename(archive, unmounted);
+      await recover();
+      expect(await fs.readdir(root)).not.toContain('archive');
+      const manifest = await readManifest(store);
+      expect(manifest.providers).toMatchObject([{ id: 'local' }, provider()]);
+      expect(manifest.pendingErasures.map((erasure: { kind: string; location: { key: string } }) =>
+        [erasure.kind, erasure.location.key]).sort()).toEqual(Object.values(names).map(key => ['remove', key]).sort());
+
+      await fs.rename(unmounted, archive);
+      await fs.rm(path.join(store, 'governance'), { recursive: true }); // Not a real key.
+      const manager = new MemoryManager({ basePath: store });
+      await manager.initialize();
+      await manager.shutdown();
+      expect(await fs.readdir(archive)).toEqual([]);
+      expect((await readManifest(store)).pendingErasures).toEqual([]);
+    });
+
+    it('does not remove blobs that the recovered store refers to', async () => {
+      // A backup made while the provider was offline has its chunks but does not list it.
+      const manifest = await readManifest(store);
+      await fs.writeFile(path.join(store, 'manifest.json'), JSON.stringify({
+        ...manifest, providers: manifest.providers.slice(0, 1), pendingErasures: [], userProfiles: [],
+        chunks: manifest.chunks.filter(({ id }: { id: string }) => id !== 'erased'),
+      }));
+      const { id } = await createBackup({ basePath: store });
+      await fs.writeFile(path.join(store, 'manifest.json'), JSON.stringify(manifest));
+      await recover({ backupId: id });
+      expect(await fs.readdir(archive)).toEqual([names.chunk]);
+    });
+
+    it('does not mistake recovered blobs for leftovers when providers share a directory', async () => {
+      const manifest = await readManifest(store);
+      manifest.providers[1].basePath = 'storage';
+      await fs.writeFile(path.join(store, 'manifest.json'), JSON.stringify(manifest));
+      for (const key of Object.values(names)) await fs.rename(path.join(archive, key), path.join(store, 'storage', key));
+      await recover();
+      expect(await snapshot(store)).toEqual(before);
+    });
+
+    it('can be interrupted at any point without losing data', async () => {
+      const all = async () => ({ ...await snapshot(store), ...await snapshot(archive) });
+      const live = await all();
+      const pristine = path.join(root, 'pristine');
+      const copy = async (from: string, to: string) => {
+        for (const dir of ['store', 'archive']) {
+          await fs.rm(path.join(to, dir), { recursive: true, force: true });
+          await fs.cp(path.join(from, dir), path.join(to, dir), { recursive: true });
+        }
+      };
+      await copy(root, pristine);
+
+      const rename = fs.rename;
+      let moves = 0;
+      const failAt = (limit: number, undo: boolean) => {
+        moves = 0;
+        jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+          if (!String(from).includes('.ic-tmp-')) {
+            moves++;
+            if (undo ? moves === limit : moves >= limit) throw new Error('interrupted');
+          }
+          return rename(from, to);
+        });
+      };
+      failAt(Infinity, true);
+      await recover();
+      const total = moves;
+      expect(total).toBeGreaterThan(Object.keys(live).length);
+
+      for (let limit = 1; limit <= total; limit++) {
+        await copy(pristine, root);
+        failAt(limit, true);
+        await expect(recover()).rejects.toThrow('interrupted');
+        expect(await all()).toEqual(live);
+        // As if the process were killed: nothing is undone.
+        failAt(limit, false);
+        await expect(recover()).rejects.toThrow('interrupted');
+        expect(Object.values(await all())).toEqual(expect.arrayContaining(Object.values(live)));
+      }
+    }, 60_000);
+  });
+
+  it('says so when it passes over a newer backup', async () => {
+    await writeStore();
+    const old = await createBackup({ basePath: store });
+    const damage = async (when: string) => {
+      const id = `backup-${when}T00-00-00-000Z-0`;
+      await fs.mkdir(path.join(backups, id));
+      await fs.writeFile(path.join(backups, id, 'metadata.json'), '{');
+      return id;
+    };
+    await damage('2020-01-01');
+    const newer = [await damage('2999-01-01'), await damage('2999-01-02')];
+    await recoverFromBackup({ targetPath: store, overwriteExisting: true });
+    expect(reported.map(({ recoverable }) => recoverable)).toEqual([true, true]);
+    for (const id of newer) {
+      expect(reported.filter(({ message }) => message.includes(old.id) && message.includes(id))).toHaveLength(1);
+    }
+  });
+
   it('only picks the latest backup when it is clear which store is meant', async () => {
     const shared = path.join(root, 'shared');
     const other = path.join(root, 'other');
@@ -388,7 +576,15 @@ describe('recoverFromBackup', () => {
     await createBackup({ basePath: other, backupPath: shared });
     await recoverFromBackup({ targetPath: store, backupPath: shared, overwriteExisting: true });
     expect(await contents(store)).toEqual(['mine']);
-    await expect(recoverFromBackup({ targetPath: path.join(root, 'new'), backupPath: shared })).rejects.toThrow('pass a backupId');
+    await expect(recoverFromBackup({ targetPath: path.join(root, 'new'), backupPath: shared })).rejects.toThrow('several other stores');
+
+    // One that cannot be read may be of this store: another one's is then no safe guess.
+    const single = path.join(root, 'single');
+    await createBackup({ basePath: other, backupPath: single });
+    const target = path.join(root, 'new');
+    expect((await findLatestBackup(single, target)).sourcePath).toBe(await fs.realpath(other));
+    await fs.mkdir(path.join(single, 'backup-2020-01-01T00-00-00-000Z-0'));
+    await expect(recoverFromBackup({ targetPath: target, backupPath: single })).rejects.toThrow('may be of this one');
   });
 
   it('explains why a backup of an earlier version cannot be recovered', async () => {
@@ -426,6 +622,29 @@ describe('deleteBackup and listBackups', () => {
     expect(await deleteBackup(id, backups)).toBe(true);
     expect(await deleteBackup(id, backups)).toBe(false);
     expect(await listBackups(path.join(root, 'none'))).toEqual([]);
+  });
+
+  it('can repeat a deletion that was interrupted', async () => {
+    await writeStore();
+    const old = await createBackup({ basePath: store });
+    const stuck = path.join(backups, old.id, old.files.find(file => file.path.startsWith('storage'))!.path);
+    const rm = fs.rm;
+    jest.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (!stuck.startsWith(String(target))) return rm(target, options);
+      for (const name of Object.keys(await snapshot(String(target)))) {
+        if (path.join(String(target), name) !== stuck) await fs.unlink(path.join(String(target), name));
+      }
+      throw new Error('file is busy');
+    });
+    await createBackup({ basePath: store, maxBackups: 1 });
+    expect(reported.pop()?.message).toContain('file is busy');
+    await expect(deleteBackup(old.id, backups)).rejects.toThrow('file is busy');
+    expect((await listBackups(backups)).map(({ id }) => id)).toContain(old.id);
+    await expect(verifyBackup(old.id, backups)).rejects.toThrow('is missing');
+
+    jest.restoreAllMocks();
+    expect(await deleteBackup(old.id, backups)).toBe(true);
+    expect(await fs.readdir(backups)).not.toContain(old.id);
   });
 
   it.each(['', '.', '..', '../victim', 'backup-x/../../victim', 'victim'])('refuses the id %j', async id => {

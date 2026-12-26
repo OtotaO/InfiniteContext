@@ -51,14 +51,29 @@ if [ ! -f "$app/dist/cli.js" ]; then
   # Unpack beside the final location, so that an interrupted run never leaves
   # a half-unpacked application in it.
   unpacked="$(mktemp -d "$cache/unpack.XXXXXX")"
-  trap 'rm -rf "$unpacked"' EXIT
+  trap 'rm -rf "$unpacked" "$unpacked.old"' EXIT
   tail -n +${archiveLine} "$0" | tar -xzf - -C "$unpacked"
-  # Another run may have finished first; anything else there is incomplete.
-  if [ ! -f "$app/dist/cli.js" ]; then
-    rm -rf "$app"
-    mv "$unpacked" "$app"
-  fi
-  rm -rf "$unpacked"
+  # Another run may have finished first and be using its copy. That one stays:
+  # a rename, unlike mv, fails if the target is a directory with content.
+  node -e '
+    const fs = require("fs");
+    const [unpacked, app] = process.argv.slice(1);
+    const install = () => {
+      try {
+        fs.renameSync(unpacked, app);
+      } catch (error) {
+        if (!fs.existsSync(app + "/dist/cli.js")) throw error;
+      }
+    };
+    try {
+      install();
+    } catch {
+      // What is there is incomplete, unless another run has just moved it away.
+      try { fs.renameSync(app, unpacked + ".old"); } catch {}
+      install();
+    }
+  ' "$unpacked" "$app"
+  rm -rf "$unpacked" "$unpacked.old"
   trap - EXIT
 fi
 

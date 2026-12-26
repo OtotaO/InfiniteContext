@@ -50,11 +50,11 @@ export function defaultRetentionFields() {
   };
 }
 
-function lifecycleOf(record: GovernedRecord): Metadata | ProfileMemory {
+function lifecycleOf<T extends object>(record: Chunk | T): Metadata | T {
   return 'metadata' in record ? record.metadata : record;
 }
 
-export function isExpired(record: GovernedRecord, now: Date = new Date()): boolean {
+export function isExpired(record: GovernedRecord | UserProfileMemory, now: Date = new Date()): boolean {
   const { expiresAt } = lifecycleOf(record);
   return typeof expiresAt === 'string' && new Date(expiresAt).getTime() <= now.getTime();
 }
@@ -119,7 +119,7 @@ export function memoryMatchesQuery(memory: GovernedRecord, query: MemoryQuery = 
   return true;
 }
 
-/** The category and trace labels that were inferred from the content, if any. */
+/** The category and trace labels of a chunk, which may be inferred from its content. */
 function inferredLabels(metadata: Metadata): { category?: unknown; memoryTrace?: unknown } {
   const { extractedMemory, memoryHierarchy } = metadata;
   return { ...(memoryHierarchy as object | undefined), ...(extractedMemory as object | undefined) };
@@ -128,6 +128,12 @@ function inferredLabels(metadata: Metadata): { category?: unknown; memoryTrace?:
 /** Whether a bucket is named after the trace label inferred from this chunk's content. */
 export function isInferredTraceName(metadata: Metadata, name: string): boolean {
   return inferredLabels(metadata).memoryTrace === name;
+}
+
+/** Whether a bucket is named after either label inferred from this chunk's content. */
+export function isInferredName(metadata: Metadata, name: string): boolean {
+  const { category, memoryTrace } = inferredLabels(metadata);
+  return category === name || memoryTrace === name;
 }
 
 /** Whether a stored tombstone still carries more than a tombstone may. */
@@ -220,6 +226,7 @@ export function deleteProfileMemoryMarker(memory: ProfileMemory, reason?: string
  */
 export function userProfileMatchesQuery(profile: UserProfileMemory, query: MemoryQuery = {}): boolean {
   if (!query.includeDeleted && profile.deletionStatus === DeletionStatus.DELETED) return false;
+  if (!query.includeExpired && isExpired(profile)) return false;
   if (query.userId !== undefined && profile.userId !== query.userId) return false;
   // Facets a profile aggregate cannot satisfy: presence means "not a profile".
   const facets = [query.domain, query.bucket, query.bucketId, query.bucketName, query.tag, query.sensitivity];

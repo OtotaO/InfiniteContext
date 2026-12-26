@@ -5,12 +5,16 @@
 import { readFileSync } from 'fs';
 import dotenv from 'dotenv';
 import { lockDirectory } from './cli/lock.js';
-import { runCli } from './cli/program.js';
+import { printable, runCli } from './cli/program.js';
 import { errorHandler, InfiniteContext, OpenAI } from './index.js';
 
 dotenv.config();
-// Every error reaches the user once, through the command that failed.
+// Every error reaches the user once: through the command that failed, or here
+// if the command went on without the part that failed.
 errorHandler.configure({ console: false });
+errorHandler.addErrorListener((error) => {
+  if (error.recoverable) process.stderr.write(`Warning: ${printable(error.message)}\n`);
+});
 
 // A reader that stops early (`infinite-context list | head`) must not stop
 // pending writes from being saved.

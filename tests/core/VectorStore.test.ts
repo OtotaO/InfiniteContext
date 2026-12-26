@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach } from '@jest/globals';
 import { VectorStore } from '../../src/core/VectorStore.js';
 import { Chunk } from '../../src/core/types.js';
 import { indexManager, IndexType } from '../../src/utils/IndexManager.js';
+import { itWithHnsw } from '../hnsw.js';
 import { randomUUID } from 'crypto';
 import { mkdtemp, readFile, stat, unlink } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -213,7 +214,7 @@ describe('VectorStore', () => {
       expect(secondShard.entries).toHaveLength(1);
     });
 
-    it('should build and query an approximate HNSW index', async () => {
+    itWithHnsw('should build and query an approximate HNSW index', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'index-manager-hnsw-'));
       const params = { type: IndexType.HNSW, dimension, metric: 'cosine' as const, M: 16, efConstruction: 100 };
       const outputPath = join(tempDir, 'hnsw-index.json');

@@ -56,6 +56,9 @@ describe('long-term memory safety controls', () => {
 
     const listed = manager.listMemories({ domain: 'work' });
     expect(listed.chunks.map(chunk => chunk.id)).toEqual([active.id]);
+    const query = await embeddingFunction('active memory');
+    expect(bucket.search(query, 10).map(({ chunk }) => chunk.id)).toEqual([active.id]);
+    expect((await manager.searchBuckets([bucket], 'active memory', { k: 10 })).map(({ chunk }) => chunk.id)).toEqual([active.id]);
 
     await manager.shutdown();
   });

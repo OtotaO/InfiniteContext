@@ -13,6 +13,8 @@ import { isOnLegalHold, isRetrievable, isTombstone } from '../utils/MemorySafety
  * renamed and any derived state should be rebuilt.
  */
 export type BucketChangeEvent =
+  /** Chunks or buckets are about to be added: a listener refuses by throwing. */
+  | { type: 'check'; chunks: Chunk[]; buckets: Bucket[] }
   | { type: 'add'; chunks: Chunk[] }
   | { type: 'update'; chunk: Chunk }
   | {
@@ -41,9 +43,12 @@ export class Bucket {
   private domain: string;
   private description?: string;
   private nameIsDerived: boolean;
+  private readonly trace: boolean;
   private vectorStore: VectorStore;
   private subBuckets: Map<string, Bucket> = new Map();
   private parentId?: string;
+  /** The bucket this one is attached to. */
+  private parent?: Bucket;
   private onChange?: BucketChangeListener;
 
   /**
@@ -60,6 +65,7 @@ export class Bucket {
     this.description = config.description;
     this.parentId = config.parentId;
     this.nameIsDerived = config.nameIsDerived ?? false;
+    this.trace = config.isTrace ?? false;
     this.vectorStore = vectorStore || new VectorStore();
     this.onChange = onChange;
   }
@@ -93,6 +99,7 @@ export class Bucket {
       description: this.description,
       parentId: this.parentId,
       ...(this.nameIsDerived ? { nameIsDerived: true } : {}),
+      ...(this.trace ? { isTrace: true } : {}),
     };
   }
 
@@ -104,6 +111,11 @@ export class Bucket {
   /** Whether the name was inferred from stored content. */
   public hasDerivedName(): boolean {
     return this.nameIsDerived;
+  }
+
+  /** Whether the bucket holds the episodes of one memory trace. */
+  public isTrace(): boolean {
+    return this.trace;
   }
 
   /**
@@ -141,6 +153,8 @@ export class Bucket {
    * @returns The chunks' positions in the vector store
    */
   public addChunks(chunks: Chunk[]): number[] {
+    chunks.forEach(chunk => assertReplaceable(this.vectorStore.liveChunk(chunk.id), chunk));
+    this.onChange?.({ type: 'check', chunks, buckets: [] });
     const replaced = new Set(chunks.filter(chunk => this.vectorStore.liveChunk(chunk.id)).map(chunk => chunk.id));
     chunks.forEach(chunk => this.stamp(chunk));
     const positions = this.vectorStore.addChunks(chunks);
@@ -236,20 +250,15 @@ export class Bucket {
    * @returns The created sub-bucket
    */
   public addSubBucket(config: Omit<BucketConfig, 'id' | 'parentId'> & Partial<Pick<BucketConfig, 'id'>>): Bucket {
-    const subBucket = new Bucket(
-      { ...config, id: config.id || randomUUID(), parentId: this.id },
-      undefined,
-      this.onChange
-    );
-    this.subBuckets.set(subBucket.getId(), subBucket);
-    this.onChange?.({ type: 'structure', added: [subBucket] });
-
+    const subBucket = new Bucket({ ...config, id: config.id || randomUUID() });
+    this.addExistingSubBucket(subBucket);
     return subBucket;
   }
 
   /**
-   * Attach an existing bucket (and its descendants) as a sub-bucket. Its future
-   * changes are reported to this bucket's listener.
+   * Attach an existing bucket (and its descendants) as a sub-bucket, taking it
+   * from the bucket it was in. Its future changes are reported to this bucket's
+   * listener.
    *
    * @param bucket - The bucket to attach
    */
@@ -257,6 +266,12 @@ export class Bucket {
     if (bucket.selfAndDescendants().includes(this)) {
       throw new Error('Cannot attach a bucket to itself or to one of its descendants');
     }
+    const known = this.id === bucket.id ? this : this.subBuckets.get(bucket.id);
+    if (known && known !== bucket) throw new Error(`A bucket with ID ${bucket.id} already exists`);
+    this.onChange?.({ type: 'check', chunks: [], buckets: bucket.selfAndDescendants() });
+
+    if (bucket.parent !== this) bucket.parent?.subBuckets.delete(bucket.id);
+    bucket.parent = this;
     bucket.parentId = this.id;
     bucket.setChangeListener(this.onChange);
     this.subBuckets.set(bucket.getId(), bucket);
@@ -294,6 +309,7 @@ export class Bucket {
     }
     subBucket.assertNoLegalHold();
     this.subBuckets.delete(id);
+    subBucket.parent = undefined;
     subBucket.setChangeListener(undefined);
     this.onChange?.({
       type: 'remove',
@@ -347,8 +363,18 @@ export class Bucket {
     return buckets.find(bucket => bucket.vectorStore.liveChunk(chunkId) !== undefined);
   }
 
-  /** Replace a chunk stored in this bucket or any descendant bucket. */
+  /**
+   * Replace a chunk stored in this bucket or any descendant bucket. Throws if
+   * that would bring back erased content or lose content on legal hold.
+   */
   public updateChunk(chunk: Chunk, recursive: boolean = true): boolean {
+    const stored = this.findOwner(chunk.id, recursive)?.vectorStore.liveChunk(chunk.id);
+    assertReplaceable(stored, chunk);
+    return this.replaceChunk(chunk, recursive);
+  }
+
+  /** @internal Like updateChunk, for callers that have applied the rules for erasures and holds themselves. */
+  public replaceChunk(chunk: Chunk, recursive: boolean = true): boolean {
     const owner = this.findOwner(chunk.id, recursive);
     if (!owner) {
       return false;
@@ -431,6 +457,16 @@ export class Bucket {
 
     return `Bucket "${this.name}" (${this.domain}) contains ${chunks.length} chunks.
 Recent content includes: ${summaries.join(' ')}`;
+  }
+}
+
+/** Erased content must not come back, nor content on legal hold be lost, by storing over it. */
+export function assertReplaceable(stored: Chunk | undefined, next: Chunk): void {
+  if (!stored) return;
+  if (isTombstone(stored)) {
+    if (!isTombstone(next)) throw new Error(`Chunk ${next.id} has been erased and cannot be stored again`);
+  } else if (isOnLegalHold(stored) && stored.content !== next.content) {
+    throw new Error(`Chunk ${next.id} is on legal hold and its content cannot be replaced`);
   }
 }
 

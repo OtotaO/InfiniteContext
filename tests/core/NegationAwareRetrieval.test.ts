@@ -55,6 +55,13 @@ describe('parseNegation', () => {
     "I don't want to lose data",
     'the deploy did not succeed',
     '5 minus 3',
+    'docker no space left on device',
+    'python no module named requests',
+    'ssh no route to host',
+    'npm error no matching version found',
+    'invoice no 4711',
+    'Beethoven symphonies and no 5',
+    'python try except block',
   ])('does not treat "%s" as an exclusion', query => {
     expect(parseNegation(query)).toEqual({ positive: query, negatedPhrases: [], hasNegation: false });
   });
@@ -67,6 +74,8 @@ describe('parseNegation', () => {
     ["recipes that don't contain nuts", 'recipes that', ['nuts']],
     ['Python but not Django', 'Python', ['Django']],
     ['recipes with no nuts', 'recipes', ['nuts']],
+    ['tea but no sugar', 'tea', ['sugar']],
+    ['coffee, no sugar', 'coffee', ['sugar']],
     ['frameworks without node.js.', 'frameworks', ['node.js']],
     ['desserts without nuts, eggs, or dairy', 'desserts', ['nuts', 'eggs', 'dairy']],
     ['notes (excluding drafts)', 'notes', ['drafts']],

@@ -62,8 +62,6 @@ const NOT_IDIOMS = words(
   'only just to sure yet able enough found available necessarily always really so too much many until ' +
   'working present visible possible compatible');
 const NO_IDIOMS = words('longer one matter more less idea way doubt problem to');
-/** Verbs whose object "no" merely reports as absent: "returns no results". */
-const REPORTING_VERBS = words('get gets got getting give gives gave return returns returned see find finds found shows says say');
 const UNPUNCTUATED: Record<string, string> = { dont: "don't", doesnt: "doesn't", didnt: "didn't", isnt: "isn't", arent: "aren't" };
 
 function tokenize(query: string): string[] {
@@ -115,6 +113,7 @@ class NegationParser {
     if (EXCLUSION_WORDS.has(token) || EXCLUSION_PAIRS[token] === next) {
       // "Why does it fail without X" is about X, and so is "can't live without X".
       if (clause.some(word => word === 'why' || this.isNegator(word))) return undefined;
+      if (token === 'except' && clause.includes('try')) return undefined;
       if (token === 'minus' && [this.lower[i - 1], next].some(word => /^\d/.test(word ?? ''))) return undefined;
       return i + (EXCLUSION_WORDS.has(token) ? 1 : 2);
     }
@@ -139,9 +138,12 @@ class NegationParser {
 
   private afterNo(i: number, clause: string[]): number | undefined {
     const previous = this.lower[i - 1] ?? '';
-    if (NO_IDIOMS.has(this.lower[i + 1] ?? '') || this.isQuestion(clause)) return undefined;
-    if (clause.some(word => AUXILIARIES.has(word)) || REPORTING_VERBS.has(previous)) return undefined;
-    if (isStopWord(previous) && !/^(?:with|but|and)$/.test(previous)) return undefined;
+    const next = this.lower[i + 1] ?? '';
+    // "Docker no space left" reports a state; "tea with no sugar" excludes something.
+    if (!/^(?:with|but|and|,)$/.test(previous)) return undefined;
+    // "And no 5" is a number.
+    if (NO_IDIOMS.has(next) || /^\d/.test(next)) return undefined;
+    if (this.isQuestion(clause) || clause.some(word => AUXILIARIES.has(word))) return undefined;
     return this.hasTopicBefore(i) ? i + 1 : undefined;
   }
 

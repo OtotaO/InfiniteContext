@@ -60,7 +60,7 @@ export interface StorageProvider {
    * is durably replaced rather than orphaned under a new key. Optional: without
    * it, the replacement is stored as a new object and the original deleted.
    *
-   * Throws when the object does not exist (the message contains "not found").
+   * Throws when the object does not exist.
    *
    * @param location - The existing location to overwrite
    * @param data - The replacement data

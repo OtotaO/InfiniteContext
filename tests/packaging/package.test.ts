@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { builtinModules } from 'module';
 import os from 'os';
@@ -95,5 +95,72 @@ describe('the prepare script', () => {
     expect(prepare()).toMatchObject({ status: 0, stdout: 'install\n' });
     installLefthook('process.exit(1)');
     expect(prepare().status).toBe(0);
+  });
+});
+
+describe('the single-file executable', () => {
+  let checkout: string;
+  let executable: string;
+  let digest: string;
+
+  /** Runs the executable with its own cache and some commands replaced by scripts. */
+  const run = (cache: string, delay = 0) =>
+    new Promise<{ status: number | null; output: string }>((resolve) => {
+      const child = spawn(executable, ['--version'], {
+        env: {
+          ...process.env,
+          XDG_CACHE_HOME: path.join(checkout, cache),
+          PATH: `${path.join(checkout, 'bin')}:${process.env.PATH}`,
+          RM_DELAY: String(delay),
+        },
+      });
+      let output = '';
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => (output += data));
+      child.on('close', (status) => resolve({ status, output }));
+    });
+  const replaceCommand = (name: string, script: string) =>
+    writeFileSync(path.join(checkout, 'bin', name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+
+  beforeAll(() => {
+    checkout = mkdtempSync(path.join(os.tmpdir(), 'ic-executable-'));
+    for (const name of ['scripts', 'dist', 'bin']) mkdirSync(path.join(checkout, name));
+    for (const name of ['scripts/build-llamafile.js', 'package.json', 'package-lock.json']) {
+      cpSync(path.join(root, name), path.join(checkout, name));
+    }
+    // Loads a part of itself late, as the command line does.
+    writeFileSync(path.join(checkout, 'dist/late.js'), `export default ${JSON.stringify(manifest.version)};`);
+    writeFileSync(
+      path.join(checkout, 'dist/cli.js'),
+      'await new Promise((resolve) => setTimeout(resolve, 100)); console.log((await import("./late.js")).default);'
+    );
+    replaceCommand('npm', 'exit 0');
+    const built = spawnSync(process.execPath, ['scripts/build-llamafile.js'], {
+      cwd: checkout,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${path.join(checkout, 'bin')}:${process.env.PATH}` },
+    });
+    expect(built).toMatchObject({ status: 0, stderr: '' });
+    executable = path.join(checkout, 'build/infinite-context');
+    [digest] = /(?<=infinite-context"\napp="\$cache\/)\w+/.exec(readFileSync(executable, 'latin1'))!;
+    // Slow and out of step, so that a run that removes the copy of another is caught.
+    replaceCommand('rm', 'sleep "$RM_DELAY"; PATH=/bin:/usr/bin rm "$@"; sleep 0.3');
+  });
+  afterAll(() => rmSync(checkout, { recursive: true, force: true }));
+
+  const ok = { status: 0, output: `${manifest.version}\n` };
+
+  it('survives several first runs at the same time', async () => {
+    // The second one would still remove files when the first one starts.
+    const delays = [0, 0.45];
+    expect(await Promise.all(delays.map((delay) => run('new', delay)))).toEqual(delays.map(() => ok));
+    expect(readdirSync(path.join(checkout, 'new/infinite-context'))).toEqual([digest]);
+  });
+
+  it('replaces an incomplete copy', async () => {
+    const cache = path.join(checkout, 'damaged/infinite-context');
+    mkdirSync(path.join(cache, digest, 'dist'), { recursive: true });
+    writeFileSync(path.join(cache, digest, 'dist/late.js'), '');
+    expect(await run('damaged')).toEqual(ok);
+    expect(readdirSync(cache)).toEqual([digest]);
   });
 });

@@ -1,10 +1,12 @@
 import { createHash } from 'crypto';
-import { normalizeApostrophes } from '../categorization/utils/TextAnalyzer.js';
 import {
   DEFAULT_PROFILE_PRIVACY,
   findUserStatements,
   isProfileFieldAllowed,
+  matchStatements,
   mergeProfilePrivacy,
+  userSentences,
+  WORD_START,
 } from './ProfileMemoryExtractor.js';
 import { ExtractedMemory, MemoryExtractionInput, MemoryExtractor, UserProfilePrivacySettings } from './types.js';
 
@@ -19,24 +21,12 @@ const DOMAIN_KEYWORDS: Array<{ domain: string; pattern: RegExp }> = [
 ];
 
 const NAME_WORD = "\\p{Lu}[\\p{L}\\p{M}'-]*";
-const FULL_NAME = `(${NAME_WORD}(?:[ \\t]+${NAME_WORD}){0,2})`;
-// Only the lead-ins ignore case: a name has to be capitalised to be one.
+const TITLE = '(?:(?:Dr|Mr|Mrs|Ms|Prof|St)\\.[ \\t]+)?';
+// Only the lead-in ignores case: a name has to be capitalised to be one. "I'm X"
+// is no introduction: X can as well be a nationality, a belief or an illness.
 const INTRODUCTION = new RegExp(
-  `(?<![\\p{L}\\p{N}'])[Mm][Yy][ \\t]+[Nn][Aa][Mm][Ee](?:[ \\t]+[Ii][Ss]|'[Ss])[ \\t]+(?:${FULL_NAME}|(\\p{Lo}[\\p{Lo}\\p{M}・]*))`, 'u');
-// "I'm X" introduces a person only when nothing else follows X in the clause.
-const SELF_REFERENCE = new RegExp(
-  `(?<![\\p{L}\\p{N}'])I(?:[ \\t]+am|'m)[ \\t]+${FULL_NAME}(?=[ \\t]*(?:[.,;!?)\\n]|$|[ \\t](?:and|from)(?!\\p{L})))`, 'gu');
-/** Capitalised words that follow "I'm" without being names, some of them sensitive. */
-const NOT_A_NAME = new RegExp(
-  '^(?:' +
-  'American|Arab|Argentinian|Asian|Australian|Austrian|Belgian|Brazilian|British|Canadian|Chilean|Chinese|Colombian|' +
-  'Croatian|Cuban|Czech|Danish|Dutch|Egyptian|English|European|Filipino|Finnish|French|German|Greek|Hungarian|Indian|' +
-  'Indonesian|Iranian|Iraqi|Irish|Israeli|Italian|Japanese|Kenyan|Korean|Lebanese|Mexican|Moroccan|Nigerian|Norwegian|' +
-  'Pakistani|Persian|Peruvian|Polish|Portuguese|Romanian|Russian|Scottish|Serbian|Spanish|Swedish|Swiss|Syrian|Thai|' +
-  'Turkish|Ukrainian|Vietnamese|Welsh|African|Latino|Latina|Hispanic|' +
-  'Buddhist|Catholic|Hindu|Jewish|Muslim|Protestant|Sikh|Democrat|Republican|' +
-  'Sorry|Fine|Good|Great|Happy|Sad|Tired|Sure|Not|Here|Back|Done|Ready|Interested|Looking|Trying' +
-  ')(?![\\p{L}])', 'u');
+  `${WORD_START}[Mm][Yy][ \\t]+[Nn][Aa][Mm][Ee](?:[ \\t]+[Ii][Ss]|'[Ss])[ \\t]+` +
+  `(${TITLE}${NAME_WORD}(?:[ \\t]+${NAME_WORD}){0,2}|\\p{Lo}[\\p{Lo}\\p{M}・]*)`, 'gu');
 
 function wholeWords(alternatives: string): RegExp {
   return new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternatives})(?![\\p{L}\\p{N}])`, 'iu');
@@ -230,15 +220,6 @@ function inferTrace(text: string): string {
 }
 
 function findUserName(prompt: string): string | undefined {
-  const text = normalizeApostrophes(prompt);
-  const introduction = text.match(INTRODUCTION);
-  if (introduction) return (introduction[1] ?? introduction[2]).replace(/['-]+$/, '');
-
-  for (const [, name] of text.matchAll(SELF_REFERENCE)) {
-    // All capitals is a title or shouting ("I'm CEO").
-    if (/\p{Ll}/u.test(name.split(/[ \t]/)[0]) && !NOT_A_NAME.test(name)) {
-      return name.replace(/['-]+$/, '');
-    }
-  }
-  return undefined;
+  const [introduction] = matchStatements(userSentences(prompt), INTRODUCTION);
+  return introduction?.[1].replace(/['-]+$/, '');
 }

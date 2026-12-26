@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import {
   Chunk,
   HierarchicalSearchResponse,
@@ -7,7 +8,7 @@ import {
 } from './types.js';
 import { hierarchyLabels } from './Bucket.js';
 import { cloneChunk } from './ChunkUtils.js';
-import { effectiveMemoryWeight, weightScore } from './MemoryLifecycle.js';
+import { DEFAULT_MEMORY_WEIGHT, effectiveMemoryWeight, weightScore } from './MemoryLifecycle.js';
 import { HnswModule, loadHnsw } from '../utils/HnswLoader.js';
 import { isRetrievable, isTombstone } from '../utils/MemorySafety.js';
 
@@ -17,6 +18,9 @@ import { isRetrievable, isTombstone } from '../utils/MemorySafety.js';
  * so the ANN overhead isn't worth it.
  */
 export const DEFAULT_ANN_THRESHOLD = 2_000;
+
+/** How long building a graph may keep other work waiting before it yields. */
+const BUILD_SLICE_MS = 10;
 
 export interface HierarchicalRetrieverOptions {
   domainK?: number;
@@ -48,11 +52,20 @@ interface Aggregate {
   sums: Map<number, { sum: number[]; count: number }>;
 }
 
+/**
+ * An HNSW graph with one point per distinct embedding. Copies of a point would
+ * link mostly to each other, and searches would get stuck among them.
+ */
 interface AnnIndex {
   index: InstanceType<HnswModule['HierarchicalNSW']>;
-  /** Label i corresponds to episodes[i]; removed episodes leave a hole. */
-  episodes: Array<Episode | undefined>;
+  /** The episodes that share the point with label i; empty once they are all removed. */
+  episodes: Episode[][];
+  /** Label of each episode, by its id. */
   labels: Map<string, number>;
+  /** Label of each embedding, by its digest. */
+  points: Map<string, number>;
+  /** Number of points that have episodes. */
+  livePoints: number;
   dimension: number;
 }
 
@@ -72,29 +85,31 @@ const LEVEL_ZERO_COUNTS: Record<HierarchyLevel, number> = {
  * Builds H-MEM style positional indexes and performs routed, top-down retrieval.
  *
  * Episode scores are cosine similarity weighted by memory lifecycle (feedback,
- * decay, staleness), read live from the chunks. Expired and erased chunks are
- * skipped at query time.
+ * decay, staleness), read live from the chunks. Expired chunks are dropped before
+ * a search, so that they neither attract the routing nor count as candidates.
  */
 export class HierarchicalRetriever {
   private episodes = new Map<string, Episode>();
   private aggregates = new Map<string, Aggregate>();
   private domainIds = new Set<string>();
+  /** When indexed chunks expire, for those that do. */
+  private expiries = new Map<string, number>();
   private readonly annThreshold: number;
 
   /** undefined until a build needed the native module; null when it is unavailable. */
   private hnsw: HnswModule | null | undefined;
-  private episodeAnn: AnnIndex | null = null;
   /**
-   * Per-trace local HNSW graphs (IVF+HNSW style): routed search queries only the
-   * local graph of each selected trace, which preserves recall far better than
-   * post-filtering a single global graph against a small routed subset.
+   * The global graph (id '') and local ones by trace id (IVF+HNSW style): routed
+   * search queries only the local graph of each selected trace, which preserves
+   * recall far better than post-filtering the global graph.
    */
-  private traceAnn: Map<string, AnnIndex> = new Map();
-  /** Ids ('' for the global graph) that cannot be indexed and stay on the exact scan. */
+  private anns = new Map<string, AnnIndex>();
+  /** Ids of graphs that cannot be built; their episodes stay on the exact scan. */
   private exactOnly = new Set<string>();
+  /** The graph being built, which must not keep episodes that are removed meanwhile. */
+  private unfinished?: AnnIndex;
+  // Graphs are built in the background; searches use the exact scan until then.
   private annBuilding = false;
-  // The ANN graphs are built asynchronously (native module loaded via dynamic
-  // import); search uses the exact scan until they are ready.
   private annReady: Promise<void> = Promise.resolve();
   private annGeneration = 0;
 
@@ -105,19 +120,26 @@ export class HierarchicalRetriever {
     }
   }
 
-  /** Resolves once the approximate index build for the latest rebuild settles. */
+  /** Resolves once the latest build of approximate indexes is finished or cancelled. */
   public async ready(): Promise<void> {
     await this.annReady;
   }
 
   /** Whether the flat episode scan is currently served by the approximate index. */
   public usesApproximateEpisodeIndex(): boolean {
-    return this.episodeAnn !== null;
+    return this.anns.has('');
   }
 
   /** Number of traces large enough to be served by a local approximate index. */
   public approximateTraceIndexCount(): number {
-    return this.traceAnn.size;
+    return this.anns.size - (this.anns.has('') ? 1 : 0);
+  }
+
+  /** Stop a build of approximate indexes in progress, when this retriever is no longer needed. */
+  public cancel(): void {
+    this.annGeneration++;
+    this.annBuilding = false;
+    this.unfinished = undefined;
   }
 
   /** Whether the index is empty or holds embeddings of the given size. */
@@ -130,27 +152,23 @@ export class HierarchicalRetriever {
     this.episodes.clear();
     this.aggregates.clear();
     this.domainIds.clear();
-    this.episodeAnn = null;
-    this.traceAnn = new Map();
+    this.expiries.clear();
+    this.anns.clear();
     this.exactOnly.clear();
     for (const chunk of chunks) {
       if (isIndexable(chunk)) this.insert(chunk);
     }
-
-    const generation = ++this.annGeneration;
-    this.annBuilding = this.episodes.size >= this.annThreshold && this.hnsw !== null;
-    this.annReady = this.annBuilding ? this.buildAnnIndexes(generation) : Promise.resolve();
+    this.startAnnBuild();
   }
 
   /**
-   * Incrementally add (or replace) a chunk. Returns false when the append would
-   * require an ANN graph whose native module has not been loaded yet: the caller
-   * should then do a full rebuild, which loads it.
+   * Incrementally add (or replace) a chunk. Returns false when this retriever
+   * should be dropped and rebuilt: the append requires a graph whose native module
+   * has not been loaded yet, or the replacement left a graph mostly holes.
    */
   public addChunk(chunk: Chunk): boolean {
     if (!isIndexable(chunk)) {
-      this.removeChunk(chunk.id);
-      return true;
+      return this.removeChunk(chunk.id);
     }
     if (this.hnsw === undefined && !this.annBuilding) {
       const grows = this.episodes.has(chunk.id) ? 0 : 1;
@@ -159,11 +177,19 @@ export class HierarchicalRetriever {
       }
     }
 
+    const healthy = this.removeChunk(chunk.id);
     const episode = this.insert(chunk);
-    if (this.hnsw && !this.annBuilding) {
-      this.extendAnn(this.hnsw, episode);
+    for (const id of ['', episode.traceId]) {
+      const ann = this.anns.get(id);
+      if (ann && !annAdd(ann, episode)) {
+        this.anns.delete(id);
+        this.exactOnly.add(id);
+      }
     }
-    return true;
+    if (!this.annBuilding && (this.isAnnDue('') || this.isAnnDue(episode.traceId))) {
+      this.startAnnBuild();
+    }
+    return healthy;
   }
 
   /** Remove a chunk. Returns false when the indexes should be rebuilt instead. */
@@ -173,6 +199,7 @@ export class HierarchicalRetriever {
       return true;
     }
     this.episodes.delete(chunkId);
+    this.expiries.delete(chunkId);
 
     let childId = chunkId;
     let node = this.aggregates.get(episode.traceId);
@@ -198,20 +225,17 @@ export class HierarchicalRetriever {
       node = node.parentId ? this.aggregates.get(node.parentId) : undefined;
     }
 
-    const globalHealthy = !this.episodeAnn || annRemove(this.episodeAnn, chunkId);
-    const local = this.traceAnn.get(episode.traceId);
-    const localHealthy = !local || annRemove(local, chunkId);
-    return globalHealthy && localHealthy;
+    return [this.anns.get(''), this.anns.get(episode.traceId), this.unfinished]
+      .map(ann => !ann || annRemove(ann, chunkId))
+      .every(healthy => healthy);
   }
 
   private insert(chunk: Chunk): Episode {
-    if (this.episodes.has(chunk.id)) {
-      this.removeChunk(chunk.id);
-    }
-
     const ids = deriveIds(chunk);
     const episode: Episode = { id: chunk.id, chunk, norm: normOf(chunk.embedding), traceId: ids.traceId };
     this.episodes.set(episode.id, episode);
+    const expiry = Date.parse(chunk.metadata.expiresAt ?? '');
+    if (!Number.isNaN(expiry)) this.expiries.set(chunk.id, expiry);
 
     this.extendAggregate(ids.domainId, HierarchyLevel.DOMAIN, ids.domain, undefined, ids.categoryId, chunk.embedding);
     this.extendAggregate(ids.categoryId, HierarchyLevel.CATEGORY, ids.category, ids.domainId, ids.traceId, chunk.embedding);
@@ -252,65 +276,78 @@ export class HierarchicalRetriever {
     return Array.from(trace.children, id => this.episodes.get(id)).filter((episode): episode is Episode => !!episode);
   }
 
+  /** Whether there are enough episodes for a graph that does not exist yet. */
+  private isAnnDue(id: string): boolean {
+    const node = this.aggregates.get(id);
+    const isTrace = node?.level === HierarchyLevel.MEMORY_TRACE;
+    const size = id === '' ? this.episodes.size : isTrace ? node.children.size : 0;
+    return size >= this.annThreshold && !this.anns.has(id) && !this.exactOnly.has(id);
+  }
+
+  /** Build the graphs that are due in the background, replacing any build in progress. */
+  private startAnnBuild(): void {
+    this.cancel();
+    if (this.hnsw === null || this.episodes.size < this.annThreshold) return;
+    this.annBuilding = true;
+    this.annReady = this.buildAnnIndexes(this.annGeneration);
+  }
+
   /**
    * Build approximate (HNSW) indexes for sub-linear retrieval:
    *  - one global episode index for {@link flatSearch}, and
    *  - one local index per trace large enough to warrant it, for routed search
    *    (IVF+HNSW: route to the trace, then search its local graph).
    *
-   * Stays on the exact scan when the native module is unavailable or embeddings
-   * have an inconsistent dimension. A generation guard prevents a slow load from
-   * clobbering a newer rebuild. Everything after the load is synchronous, so
-   * episodes appended meanwhile are included.
+   * Stays on the exact scan when the native module is unavailable. A build stops
+   * when the generation changes: it was cancelled or replaced by a newer one.
    */
   private async buildAnnIndexes(generation: number): Promise<void> {
     const hnsw = await loadHnsw();
-    if (generation !== this.annGeneration) {
-      return;
-    }
+    if (generation !== this.annGeneration) return;
     this.hnsw = hnsw;
+
+    const nextDue = () => ['', ...this.aggregates.keys()].find(id => this.isAnnDue(id));
+    for (let id = hnsw ? nextDue() : undefined; id !== undefined; id = nextDue()) {
+      await this.buildAnn(hnsw!, id, generation);
+      if (generation !== this.annGeneration) return;
+    }
     this.annBuilding = false;
-    if (!hnsw) {
-      return;
-    }
-
-    this.buildGlobalAnn(hnsw);
-    for (const node of this.aggregates.values()) {
-      if (node.level === HierarchyLevel.MEMORY_TRACE) this.buildTraceAnn(hnsw, node);
-    }
   }
 
-  private buildGlobalAnn(hnsw: HnswModule): void {
-    if (this.episodes.size < this.annThreshold || this.exactOnly.has('')) return;
-    this.episodeAnn = makeAnnIndex(hnsw, Array.from(this.episodes.values()));
-    if (!this.episodeAnn) this.exactOnly.add('');
+  /** Build one graph in slices, so that other work gets its turn. */
+  private async buildAnn(hnsw: HnswModule, id: string, generation: number): Promise<void> {
+    const trace = this.aggregates.get(id);
+    const ids = trace ? trace.children : this.episodes;
+    const ann = makeAnnIndex(hnsw, trace ? [trace] : this.domains(), ids.size);
+    this.unfinished = ann;
+
+    let sliceEnd = Date.now() + BUILD_SLICE_MS;
+    // Iterating over the live ids also visits episodes that are added meanwhile.
+    for (const episodeId of ids.keys()) {
+      if (!ann || !annAdd(ann, this.episodes.get(episodeId)!)) {
+        this.unfinished = undefined;
+        this.exactOnly.add(id);
+        return;
+      }
+      if (Date.now() >= sliceEnd) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (generation !== this.annGeneration) return;
+        sliceEnd = Date.now() + BUILD_SLICE_MS;
+      }
+    }
+    this.unfinished = undefined;
+    // A trace that was emptied and created again needs a graph of its own.
+    if (ann && this.aggregates.get(id) === trace) this.anns.set(id, ann);
   }
 
-  private buildTraceAnn(hnsw: HnswModule, trace: Aggregate): void {
-    if (trace.children.size < this.annThreshold || this.exactOnly.has(trace.id)) return;
-    const local = makeAnnIndex(hnsw, this.episodesOf(trace));
-    if (local) {
-      this.traceAnn.set(trace.id, local);
-    } else {
-      this.exactOnly.add(trace.id);
+  private dropExpired(now: Date): void {
+    let healthy = true;
+    for (const [id, expiry] of this.expiries) {
+      if (expiry <= now.getTime() && !this.removeChunk(id)) healthy = false;
     }
-  }
-
-  /** Keep the graphs in sync with an appended episode, creating those that became due. */
-  private extendAnn(hnsw: HnswModule, episode: Episode): void {
-    if (!this.episodeAnn) {
-      this.buildGlobalAnn(hnsw);
-    } else if (!annAdd(this.episodeAnn, episode)) {
-      this.episodeAnn = null;
-      this.exactOnly.add('');
-    }
-
-    const local = this.traceAnn.get(episode.traceId);
-    if (!local) {
-      this.buildTraceAnn(hnsw, this.aggregates.get(episode.traceId)!);
-    } else if (!annAdd(local, episode)) {
-      this.traceAnn.delete(episode.traceId);
-      this.exactOnly.add(episode.traceId);
+    if (!healthy) {
+      this.anns.clear();
+      this.startAnnBuild();
     }
   }
 
@@ -319,6 +356,7 @@ export class HierarchicalRetriever {
     const episodeK = options.episodeK ?? 10;
     const counts = { ...LEVEL_ZERO_COUNTS };
     const query = { vector: queryVector, norm: normOf(queryVector), now: new Date() };
+    this.dropExpired(query.now);
 
     const domainNodes = this.domains();
     counts[HierarchyLevel.DOMAIN] = domainNodes.length;
@@ -329,7 +367,7 @@ export class HierarchicalRetriever {
     const results = traces
       .flatMap(({ node: trace }) => {
         counts[HierarchyLevel.EPISODE] += trace.children.size;
-        const local = this.traceAnn.get(trace.id);
+        const local = this.anns.get(trace.id);
         return local ? annTop(local, query, episodeK) : topEpisodes(this.episodesOf(trace), query, episodeK);
       })
       .sort((a, b) => b.score - a.score)
@@ -350,8 +388,10 @@ export class HierarchicalRetriever {
   /** Search every episode, ignoring the hierarchy. */
   public flatSearch(queryVector: Vector, k: number = 10): HierarchicalSearchResponse {
     const query = { vector: queryVector, norm: normOf(queryVector), now: new Date() };
-    const scored = this.episodeAnn
-      ? annTop(this.episodeAnn, query, k)
+    this.dropExpired(query.now);
+    const ann = this.anns.get('');
+    const scored = ann
+      ? annTop(ann, query, k)
       : topEpisodes(this.episodes.values(), query, k);
 
     return {
@@ -459,67 +499,91 @@ function scoreEpisode(episode: Episode, query: Query): Scored<Episode> | undefin
     : { node: episode, score: weightScore(similarity, effectiveMemoryWeight(episode.chunk, query.now)) };
 }
 
-function topEpisodes(episodes: Iterable<Episode | undefined>, query: Query, k: number): Array<Scored<Episode>> {
+function topEpisodes(episodes: Iterable<Episode>, query: Query, k: number): Array<Scored<Episode>> {
   const scored: Array<Scored<Episode>> = [];
   for (const episode of episodes) {
-    const result = episode && scoreEpisode(episode, query);
+    const result = scoreEpisode(episode, query);
     if (result) scored.push(result);
   }
   return top(scored, k);
 }
 
+/** Whether the memory's weight can exceed the default, now or as time passes. */
+function mayOutweighDefault({ chunk: { memory } }: Episode): boolean {
+  return memory !== undefined && (memory.weight > DEFAULT_MEMORY_WEIGHT || memory.decayRate < 0);
+}
+
 /**
- * Approximate top-K over an HNSW index, over-fetching so that lifecycle weights
- * can reorder candidates. Falls back to an exact scan of the same episodes when
- * the query dimension differs, the native query throws, or lifecycle filtering
- * leaves too few results.
+ * Approximate top-K over an HNSW index. The graph ranks by similarity alone, so
+ * the candidates are widened until lifecycle weights cannot bring in another
+ * memory. Falls back to an exact scan of the same episodes when that takes too
+ * many candidates, the query dimension differs or the native query throws.
  */
 function annTop(ann: AnnIndex, query: Query, k: number): Array<Scored<Episode>> {
-  const limit = Math.min(Math.max(k * 4, 50), ann.labels.size);
-  if (query.vector.length === ann.dimension && query.norm > 0 && limit > 0) {
+  const episodes = ann.episodes.flat();
+  if (query.vector.length === ann.dimension && query.norm > 0 && episodes.length > 0) {
     try {
-      ann.index.setEf(Math.max(limit * 2, 100));
-      const { neighbors } = ann.index.searchKnn(Array.from(query.vector), limit);
-      const results = topEpisodes(neighbors.map(label => ann.episodes[label]), query, k);
-      if (results.length >= Math.min(k, ann.labels.size)) {
-        return results;
-      }
+      const vector = Array.from(query.vector);
+      const heavy = topEpisodes(episodes.filter(mayOutweighDefault), query, k);
+      let limit = Math.min(Math.max(k * 4, 50), ann.livePoints);
+      do {
+        ann.index.setEf(Math.max(limit * 2, 100));
+        const { neighbors, distances } = ann.index.searchKnn(vector, limit);
+        const near = neighbors.flatMap(label => ann.episodes[label]).filter(episode => !mayOutweighDefault(episode));
+        const results = top([...heavy, ...topEpisodes(near, query, k)], k);
+        // An unseen memory is no more similar than the last neighbor, and its
+        // weight of at most 1 can only lower that.
+        const unseen = 1 - distances[distances.length - 1];
+        if (neighbors.length === ann.livePoints || (results.length >= k && results[k - 1].score >= unseen)) {
+          return results;
+        }
+        limit *= 2;
+      } while (limit * 8 <= ann.livePoints);
     } catch {
       // Fall through to the exact scan.
     }
   }
-  return topEpisodes(ann.episodes, query, k);
+  return topEpisodes(episodes, query, k);
 }
 
-function makeAnnIndex(hnsw: HnswModule, episodes: Episode[]): AnnIndex | null {
-  const dimension = episodes[0]?.chunk.embedding.length ?? 0;
-  if (dimension === 0 || episodes.some(episode => episode.chunk.embedding.length !== dimension)) {
-    return null;
-  }
-
+/** An empty graph for the embeddings below some nodes, or undefined if their sizes differ. */
+function makeAnnIndex(hnsw: HnswModule, nodes: Aggregate[], capacity: number): AnnIndex | undefined {
+  const [dimension, ...others] = new Set(nodes.flatMap(node => Array.from(node.sums.keys())));
+  if (dimension === undefined || others.length > 0) return undefined;
   try {
     const index = new hnsw.HierarchicalNSW('cosine', dimension);
-    index.initIndex(episodes.length, 16, 200);
-    const ann: AnnIndex = { index, episodes: [], labels: new Map(), dimension };
-    return episodes.every(episode => annAdd(ann, episode)) ? ann : null;
+    index.initIndex(capacity, 16, 200);
+    return { index, episodes: [], labels: new Map(), points: new Map(), livePoints: 0, dimension };
   } catch {
-    return null;
+    return undefined;
   }
 }
 
 /** Add an episode, growing capacity as needed. Returns false on any native error. */
 function annAdd(ann: AnnIndex, episode: Episode): boolean {
-  if (episode.chunk.embedding.length !== ann.dimension) {
+  const { embedding } = episode.chunk;
+  if (embedding.length !== ann.dimension) {
     return false;
   }
   try {
-    const capacity = ann.index.getMaxElements();
-    if (ann.episodes.length >= capacity) {
-      ann.index.resizeIndex(Math.max(capacity * 2, 1));
+    // The graph stores 32-bit floats, so that is what makes points identical.
+    const digest = createHash('sha256').update(Float32Array.from(embedding)).digest('base64');
+    let label = ann.points.get(digest);
+    if (label === undefined) {
+      label = ann.episodes.length;
+      const capacity = ann.index.getMaxElements();
+      if (label >= capacity) {
+        ann.index.resizeIndex(Math.max(capacity * 2, 1));
+      }
+      ann.index.addPoint(Array.from(embedding), label);
+      ann.points.set(digest, label);
+      ann.episodes.push([]);
+      ann.livePoints++;
+    } else if (ann.episodes[label].length === 0) {
+      ann.index.unmarkDelete(label);
+      ann.livePoints++;
     }
-    const label = ann.episodes.length;
-    ann.index.addPoint(Array.from(episode.chunk.embedding), label);
-    ann.episodes.push(episode);
+    ann.episodes[label].push(episode);
     ann.labels.set(episode.id, label);
     return true;
   } catch {
@@ -534,13 +598,16 @@ function annRemove(ann: AnnIndex, episodeId: string): boolean {
     return true;
   }
   ann.labels.delete(episodeId);
-  ann.episodes[label] = undefined;
-  try {
-    ann.index.markDelete(label);
-  } catch {
-    return false;
+  ann.episodes[label] = ann.episodes[label].filter(({ id }) => id !== episodeId);
+  if (ann.episodes[label].length === 0) {
+    ann.livePoints--;
+    try {
+      ann.index.markDelete(label);
+    } catch {
+      return false;
+    }
   }
-  return ann.labels.size * 2 >= ann.episodes.length;
+  return ann.livePoints * 2 >= ann.episodes.length;
 }
 
 function deriveIds(chunk: Chunk): {
@@ -549,8 +616,9 @@ function deriveIds(chunk: Chunk): {
 } {
   const domain = chunk.metadata.domain || 'default';
   const { category, trace } = hierarchyLabels(chunk);
+  // encodeURIComponent throws on half a surrogate pair, as left by cutting text inside an emoji.
   const makeId = (level: HierarchyLevel, parts: string[]) =>
-    `${level}:${parts.map(part => encodeURIComponent(part)).join('/')}`;
+    `${level}:${parts.map(part => encodeURIComponent(part.replace(/\p{Cs}/gu, '\ufffd'))).join('/')}`;
 
   return {
     domain, category, trace,

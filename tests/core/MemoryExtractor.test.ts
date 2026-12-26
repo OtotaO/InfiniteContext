@@ -9,9 +9,13 @@ describe('DeterministicMemoryExtractor profile attributes', () => {
     ['My name is Zebediah and I like chess', 'Zebediah'],
     ['my name is Alice\nNice to meet you', 'Alice'],
     ['MY NAME IS Jean-Luc O’Brien.', "Jean-Luc O'Brien"],
-    ['I’m Élodie, can you help?', 'Élodie'],
-    ['Hi, I am Bob Marsh from Ghent', 'Bob Marsh'],
+    ['My name is Élodie, can you help?', 'Élodie'],
+    ['Hi there, my name’s Bob Marsh from Ghent', 'Bob Marsh'],
+    ['Hello everyone my name is Vivian and could you help me?', 'Vivian'],
+    ['My name is Dr. Alice Moss. I need a hotel', 'Dr. Alice Moss'],
+    ['My name is Professor Naomi Vale', 'Professor Naomi Vale'],
     ['My name is 太郎', '太郎'],
+    ['My name is Αλέξης', 'Αλέξης'],
   ])('finds the name in "%s"', async (prompt, name) => {
     expect((await attributes(prompt)).name).toBe(name);
   });
@@ -21,6 +25,24 @@ describe('DeterministicMemoryExtractor profile attributes', () => {
       expect((await attributes(prompt)).name).toBeUndefined();
     });
 
+  it.each([
+    "I'm Palestinian", 'I am Gay.', "I'm Autistic, any tips?", 'I am Ethiopian, what visa do I need?', "I'm Bob",
+  ])('takes no name from "I am": "%s"', async prompt => {
+    expect((await attributes(prompt)).name).toBeUndefined();
+  });
+
+  it.each([
+    'Translate "Hello, my name is Eve" into Irish',
+    'Translate ‘my name is Eve’ into Irish',
+    '> Hi, my name is Eve\nHow should I reply?',
+    'Proofread this letter:\n\nMy name is Eve and I apply for the job.',
+    'Pretend my name is Eve',
+    'He thinks my name is Eve',
+    'If my name is Eve, what is my name day?',
+  ])('does not take the name of somebody else: %j', async prompt => {
+    expect((await attributes(prompt)).name).toBeUndefined();
+  });
+
   it('does not read the output as the user', async () => {
     expect(await attributes('hello', "I'm Claudette. I like your question")).toEqual({});
   });
@@ -29,6 +51,7 @@ describe('DeterministicMemoryExtractor profile attributes', () => {
     expect((await attributes('I like Node.js and React. I prefer version 3.5')).preferences)
       .toEqual(['Node.js and React', 'version 3.5']);
     expect(await attributes('Do I like tea?')).toEqual({});
+    expect(await attributes('She says I prefer tea. Translate "I like tea"')).toEqual({});
   });
 
   it('respects privacy settings, also when changed later', async () => {

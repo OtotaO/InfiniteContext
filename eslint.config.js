@@ -34,8 +34,7 @@ export default defineConfig(
       '@typescript-eslint/no-misused-promises': 'error',
       '@typescript-eslint/await-thenable': 'error',
       '@typescript-eslint/no-unused-vars': unusedVars,
-      // Memory metadata is open-ended, and some of the public API still returns
-      // `any`: worth seeing, not worth failing a build over.
+      // Memory metadata is open-ended: worth seeing, not worth failing a build over.
       '@typescript-eslint/no-explicit-any': 'warn',
     },
   },

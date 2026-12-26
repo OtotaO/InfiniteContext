@@ -16,18 +16,25 @@ The categorizer is on whenever an embedding function is available. Turn it off w
 ## How a bucket is chosen
 
 1. If `overrideBucket` is given, that bucket.
-2. Otherwise the best matching existing category, if one scores above its threshold.
-3. Otherwise the domain and category found by the [memory extractor](EXTENDING.md#memory-extractors), creating buckets as needed.
+2. Otherwise `metadata.domain` and `metadata.category`, if both are given.
+3. Otherwise the best matching existing category, if one scores above its threshold. If only `metadata.domain` or only `metadata.category` is given, a match is used only when it agrees with that half.
+4. If only a category is given and an existing bucket has that name, that bucket. Whatever is still missing then, the domain or the category, comes from the [memory extractor](EXTENDING.md#memory-extractors), and buckets are created as needed.
+
+A custom memory extractor receives the outcome of steps 2 and 3 as hints and decides itself.
 
 Within the bucket, episodes are grouped by trace: `traceId` if given, else a label derived from the prompt.
 
-A category is a root bucket that holds content, or the buckets below a root that only groups them. Its keywords, example prompts and mean embedding come from that content. Three strategies score it, each from 0 to 1:
+A bucket directly below a root is a category, together with its traces. So is a root bucket that holds content itself or in traces directly below it. A root that only groups other categories is not one.
+
+A category that no caller named is named after words of its first prompt. When a later prompt matches it, the episode goes into that bucket, but the episode is not labelled with the name: that name belongs to another memory, and is dropped once that memory is erased.
+
+A category's keywords, example prompts and mean embedding come from its content. Three strategies score it, each from 0 to 1:
 
 - **Keywords** in the prompt and output. Several distinctive hits are needed to decide without the next step.
 - **Embeddings**: similarity to the category's mean embedding.
 - **Feedback**: corrections of similar prompts raise or lower a score by at most 0.6.
 
-Results are cached by prompt and output. Storing in a new bucket, erasing memories and recovering a backup refresh the categories. Call `updateCategorizer()` after changing buckets directly.
+Results are cached by prompt and output. Erasing memories, storing with `overrideBucket` and recovering a backup refresh the categories. A new bucket created by storing is known when the next prompt is categorized. Storing more in a known bucket does not refresh its category. Call `updateCategorizer()` to do so, and after changing buckets directly through the manager.
 
 ## Correcting it
 
@@ -56,6 +63,6 @@ const context = new InfiniteContext({
 });
 ```
 
-Categorizing without a confident keyword match costs one embedding request, for the prompt and output together. If it fails, storing fails: guessing would put the memory in the wrong place.
+Categorizing without a confident keyword match costs two embedding requests, one for the prompt and one for the output, and none while no category has content. Storing the memory makes a further one. If categorizing fails, storing fails: guessing would put the memory in the wrong place.
 
 Keywords and stop words are English. Other languages rely on embeddings.

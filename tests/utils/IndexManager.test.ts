@@ -5,6 +5,7 @@ import { Chunk, DeletionStatus } from '../../src/core/types.js';
 import { errorHandler, InfiniteContextError } from '../../src/utils/ErrorHandler.js';
 import { loadHnsw } from '../../src/utils/HnswLoader.js';
 import { indexManager, IndexParams, IndexType } from '../../src/utils/IndexManager.js';
+import { itWithHnsw } from '../hnsw.js';
 
 jest.mock('../../src/utils/HnswLoader.js', () => {
   const actual = jest.requireActual('../../src/utils/HnswLoader');
@@ -73,7 +74,7 @@ describe('IndexManager', () => {
     }
   });
 
-  it('writes private files and keeps only the current graph', async () => {
+  itWithHnsw('writes private files and keeps only the current graph', async () => {
     await indexManager.rebuildIndex([chunk('a', [1, 0])], hnsw(), file);
     await fs.writeFile(`${file}.hnsw`, 'graph of an earlier version');
     await fs.writeFile(path.join(path.dirname(file), 'index.json.other'), 'unrelated');
@@ -122,7 +123,7 @@ describe('IndexManager', () => {
     expect(found).toBeGreaterThanOrEqual(95);
   }, 30_000);
 
-  it('scans exactly when the graph is missing or belongs to another index', async () => {
+  itWithHnsw('scans exactly when the graph is missing or belongs to another index', async () => {
     const chunks = [chunk('a', [1, 0]), chunk('b', [0, 1])];
     await indexManager.rebuildIndex(chunks, hnsw(), file);
     const binary = path.join(path.dirname(file), (await read(file)).binary);
@@ -137,7 +138,7 @@ describe('IndexManager', () => {
     expect(reported.every(error => error.recoverable)).toBe(true);
   });
 
-  it('refuses a sidecar that points outside its directory, and invalid queries', async () => {
+  itWithHnsw('refuses a sidecar that points outside its directory, and invalid queries', async () => {
     await indexManager.rebuildIndex([chunk('a', [1, 0])], hnsw(), file);
     const sidecar = await read(file);
     await expect(search([1])).rejects.toThrow(/dimension/);
@@ -169,7 +170,7 @@ describe('IndexManager', () => {
     expect((await fs.readdir(path.dirname(file))).sort()).toEqual(before);
   });
 
-  it('merges and splits HNSW indexes into real HNSW indexes', async () => {
+  itWithHnsw('merges and splits HNSW indexes into real HNSW indexes', async () => {
     const [first, second, merged] = ['first', 'second', 'merged'].map(name => path.join(dir, `${name}.json`));
     await indexManager.rebuildIndex([chunk('a', [1, 0]), chunk('b', [0, 1])], hnsw(), first);
     await indexManager.rebuildIndex([chunk('b', [-1, 0]), chunk('c', [0, -1])], flat(), second);

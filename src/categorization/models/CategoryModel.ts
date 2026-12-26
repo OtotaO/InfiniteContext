@@ -50,6 +50,7 @@ export interface CategoryMatch {
  * Result of the categorization process
  */
 export interface CategorizationResult {
+  bucketId?: string;                   // The matched bucket; absent when nothing matched
   bucketName: string;
   bucketDomain: string;
   confidence: number;                  // 0-1

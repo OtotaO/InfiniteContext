@@ -76,7 +76,9 @@ engine. Directly extracts the paper's most practical idea.
 
 Shipped in `src/core/NegationAwareRetrieval.ts`:
 - `parseNegation()` — lightweight, clause-local parser for *exclusions*: "without
-  X", "hotels not near X", "I don't like X". A negation that describes a problem or
+  X", "hotels not near X", "I don't like X". "No X" counts only after "with",
+  "but", "and" or a comma: "tea with no sugar", not "docker no space left on
+  device". A negation that describes a problem or
   gives an instruction ("why can't I log in", "don't forget X") is about X, so such
   queries keep their plain embedding.
 - `orthogonalNegation()` — Widdows orthogonal negation: Gram-Schmidt the negated

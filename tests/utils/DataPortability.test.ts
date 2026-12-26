@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { gunzipSync, gzipSync } from 'zlib';
 import { MemoryManager } from '../../src/core/MemoryManager.js';
-import { Chunk, DeletionStatus, RetentionPolicy } from '../../src/core/types.js';
+import { Chunk, DeletionStatus, RetentionPolicy, StorageTier } from '../../src/core/types.js';
 import { SummarizationEngine } from '../../src/summarization/SummarizationEngine.js';
 import {
   ExportFormat,
@@ -15,6 +15,7 @@ import {
 import { errorHandler } from '../../src/utils/ErrorHandler.js';
 import { calculateChunkHash, matchesHash, verifyChunk } from '../../src/utils/IntegrityVerifier.js';
 import { deleteChunkMarker, redactChunk } from '../../src/utils/MemorySafety.js';
+import { FakeProvider } from '../core/helpers.js';
 
 let dir: string;
 let manager: MemoryManager;
@@ -139,6 +140,14 @@ describe('export', () => {
     expect(await ids({ bucketName: 'inbox', bucketDomain: 'notes' })).toEqual(['a', 'e']);
     expect(await ids({ bucketName: 'inbox', bucketDomain: 'notes', includeDeleted: true })).toEqual(['a', 'd', 'e']);
     expect(await ids({ filter: ({ id }: Chunk) => id === 'zzz' })).toEqual([]);
+  });
+
+  it('compresses a file named .gz unless told not to, so that it can be imported', async () => {
+    const outputPath = file('out.json.gz');
+    expect(await exportChunks([chunk('a')], { outputPath })).toMatchObject({ path: outputPath, format: 'json', compressed: true });
+    expect((await importInto(outputPath)).insertedChunkIds).toEqual(['a']);
+    expect(await exportChunks([chunk('a')], { outputPath, compress: false })).toMatchObject({ path: outputPath, compressed: false });
+    expect(JSON.parse(await fs.readFile(outputPath, 'utf-8'))).toHaveLength(1);
   });
 
   it('leaves an existing file alone when it fails', async () => {
@@ -328,6 +337,99 @@ describe('import', () => {
     await importInto(await write([chunk('x', 'leftover text', { deletionStatus: DeletionStatus.REDACTED })]), options);
     expect(manager.findChunk('x')!.chunk.content).not.toContain('leftover');
     expect(embed).not.toHaveBeenCalled();
+  });
+
+  describe('while the storage of known chunks is offline', () => {
+    let remote: FakeProvider;
+    let inputPath: string;
+    const contents = () => Array.from(remote.blobs.values(), blob => (JSON.parse(blob) as Chunk).content).sort();
+    const goOffline = async (editManifest?: (manifest: { chunks: Array<Partial<Chunk>> }) => void) => {
+      await manager.shutdown();
+      if (editManifest) {
+        const manifestPath = path.join(dir, 'store', 'manifest.json');
+        const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf-8'));
+        editManifest(manifest);
+        await fs.writeFile(manifestPath, JSON.stringify(manifest));
+      }
+      manager = await openStore('store');
+    };
+    const comeBack = async () => {
+      await manager.attachStorageProvider(remote);
+      await manager.flush();
+    };
+
+    beforeEach(async () => {
+      remote = new FakeProvider('remote');
+      await manager.attachStorageProvider(remote);
+      const bucket = manager.createBucket({ name: 'inbox', domain: 'notes' });
+      const chunks = [
+        chunk('erased', 'erased text', { userId: 'gone' }),
+        chunk('held', 'held text', { retentionPolicy: RetentionPolicy.LEGAL_HOLD }),
+        chunk('edited', 'first version'),
+      ];
+      for (const each of chunks) await manager.addAndStoreChunk(bucket, each, StorageTier.CLOUD);
+      ({ path: inputPath } = await exportChunks(chunks, { outputPath: file('out.json') }));
+      manager.deleteMemories({ userId: 'gone' });
+      await manager.addAndStoreChunk(bucket, chunk('edited', 'second version'));
+      await manager.flush();
+      expect(contents()).toEqual(['[REDACTED]', 'held text', 'second version']);
+    });
+
+    it('skips them, saying why, and changes nothing', async () => {
+      await goOffline();
+      const result = await importInto(inputPath);
+      expect(reasons(result)).toEqual([
+        expect.stringContaining('was erased'),
+        expect.stringContaining('legal hold'),
+        expect.stringMatching(/not loaded.*'replace' overwrites it/),
+      ]);
+      expect(result).toMatchObject({ succeeded: 0, errors: [] });
+      await comeBack();
+      expect(contents()).toEqual(['[REDACTED]', 'held text', 'second version']);
+      expect(manager.findChunk('edited')!.chunk.content).toBe('second version');
+    });
+
+    it('replaces only what is neither erased nor held', async () => {
+      await goOffline();
+      const result = await importInto(inputPath, { onConflict: 'replace' });
+      expect(result.insertedChunkIds).toEqual(['edited']);
+      expect(reasons(result)).toEqual([expect.stringContaining('was erased'), expect.stringContaining('legal hold')]);
+      expect(manager.findChunk('edited')).toMatchObject({ chunk: { content: 'first version' } });
+      expect(manager.findChunk('edited')!.bucket.getName()).toBe('inbox');
+      await comeBack();
+      expect(contents()).toEqual(['[REDACTED]', 'held text']);
+    });
+
+    it('imports them under new ids on request, but erased ones only when these may be revived', async () => {
+      await goOffline();
+      expect((await importInto(inputPath, { onConflict: 'new-id' })).renamedChunkIds.map(({ from }) => from).sort())
+        .toEqual(['edited', 'held']);
+      expect((await importInto(inputPath, { reviveErased: true })).renamedChunkIds.map(({ from }) => from)).toEqual(['erased']);
+      await comeBack();
+      expect(contents()).toEqual(['[REDACTED]', 'held text', 'second version']);
+    });
+
+    it('does not touch records of earlier versions, which do not say what is held or erased', async () => {
+      await goOffline(manifest => manifest.chunks.forEach(entry => { delete entry.metadata; }));
+      for (const onConflict of ['skip', 'replace', 'new-id'] as const) {
+        const result = await importInto(inputPath, { onConflict });
+        expect(reasons(result)).toEqual(Array(3).fill(expect.stringContaining('may be erased or on legal hold')));
+      }
+      expect((await importInto(inputPath, { onConflict: 'new-id', reviveErased: true })).renamedChunkIds).toHaveLength(3);
+      await comeBack();
+      expect(contents()).toEqual(['[REDACTED]', 'held text', 'second version']);
+    });
+  });
+
+  it('does not bring back an erased memory whose marker is damaged', async () => {
+    const { path: inputPath } = await exportChunks([await seed(chunk('a', 'erased text'))], { outputPath: file('out.json') });
+    manager.deleteMemories({ domain: 'notes' });
+    await manager.shutdown();
+    const storage = path.join(dir, 'store', 'storage');
+    for (const name of await fs.readdir(storage)) await fs.writeFile(path.join(storage, name), '{');
+    manager = await openStore('store');
+    expect(reasons(await importInto(inputPath))).toEqual([expect.stringContaining('was erased')]);
+    expect(await blobText()).not.toContain('erased text');
   });
 
   it('leaves nothing behind when a chunk cannot be stored', async () => {

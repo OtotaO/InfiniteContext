@@ -41,6 +41,7 @@ export interface ExportOptions {
   format?: ExportFormat;
   /** File to write, replacing any existing one. `.gz` is appended when compressing. */
   outputPath: string;
+  /** Compress with gzip. Defaults to true if `outputPath` ends in `.gz`. */
   compress?: boolean;
   /**
    * Include embeddings (default true). Without them the file is smaller, but
@@ -237,15 +238,16 @@ export class DataPortabilityManager {
         });
 
       const plain = serialize(exported, format);
-      const data = options.compress ? await gzipAsync(plain) : plain;
-      const outputPath = options.compress && !hasGzipExtension(options.outputPath)
+      const compress = options.compress ?? hasGzipExtension(options.outputPath);
+      const data = compress ? await gzipAsync(plain) : plain;
+      const outputPath = compress && !hasGzipExtension(options.outputPath)
         ? `${options.outputPath}.gz`
         : options.outputPath;
 
       await ensurePrivateDir(path.dirname(outputPath));
       await writeFileAtomic(outputPath, data);
 
-      return { path: outputPath, format, count: exported.length, size: data.length, compressed: !!options.compress };
+      return { path: outputPath, format, count: exported.length, size: data.length, compressed: compress };
     } catch (error) {
       errorHandler.handleError(new StorageError(`Export failed: ${(error as Error).message}`, {
         code: ErrorCodes.STORAGE_WRITE_FAILED,
@@ -414,11 +416,18 @@ export class DataPortabilityManager {
    * @returns The bucket to store it in, if that is determined by the stored chunk
    */
   private resolveConflict(chunk: Chunk, originalId: string, options: ImportOptions): Bucket | undefined {
-    const existing = options.memoryManager?.findChunk(originalId);
+    const existing = options.memoryManager?.findStoredChunk(originalId);
     if (!existing) return undefined;
 
     const policy = options.onConflict ?? 'skip';
     const isMarker = isTombstone(chunk);
+    // Earlier versions did not record the metadata of a chunk outside its blob.
+    const isUnknown = !existing.loaded && Object.keys(existing.chunk.metadata).every(key => key === 'tags');
+    if (isUnknown && !(policy === 'new-id' && options.reviveErased)) {
+      throw new SkipRecord(
+        'A chunk with this id is stored but not loaded, and may be erased or on legal hold; import it once its storage is available'
+      );
+    }
     const wasErased = isTombstone(existing.chunk);
     if (wasErased && !isMarker && !options.reviveErased) {
       throw new SkipRecord('The stored chunk with this id was erased; set reviveErased to import it under a new id');
@@ -427,14 +436,16 @@ export class DataPortabilityManager {
       rename(chunk, originalId);
       return undefined;
     }
-    if (policy !== 'replace') {
-      throw new SkipRecord('A chunk with this id is already stored');
-    }
     if (isDeleted(existing.chunk)) {
       throw new SkipRecord('The stored chunk with this id is already deleted');
     }
     if (isOnLegalHold(existing.chunk)) {
       throw new SkipRecord('The stored chunk with this id is on legal hold');
+    }
+    if (policy !== 'replace') {
+      throw new SkipRecord(existing.loaded
+        ? 'A chunk with this id is already stored'
+        : "A chunk with this id is stored but not loaded, e.g. because its storage is offline; onConflict 'replace' overwrites it");
     }
     return options.bucketName || options.bucketDomain ? undefined : existing.bucket;
   }

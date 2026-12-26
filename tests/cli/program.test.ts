@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { PassThrough } from 'stream';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { InfiniteContext } from '../../src/index.js';
 import { lockDirectory } from '../../src/cli/lock.js';
 import {
@@ -39,10 +39,12 @@ function fakeContext(overrides: Partial<Fake> = {}): Fake {
     exportMemories: jest.fn(() => ({ chunks: [], profileMemories: [], userProfiles: [] })),
     exportChunks: jest.fn(async (_chunks, options) => ({ path: options.outputPath, count: 0 })),
     importChunks: jest.fn(async () => ({ total: 1, succeeded: 1, failed: 0, skipped: 0, errors: [], skippedInvalidChunks: [] })),
-    createBackup: jest.fn(async () => ({ id: 'backup-1' })),
+    createBackup: jest.fn(async () => ({ id: 'backup-1', stats: { missingChunkCount: 0 } })),
     listBackups: jest.fn(async () => []),
+    findLatestBackup: jest.fn(async () => ({ id: 'backup-1' })),
     recoverFromBackup: jest.fn(async () => true),
     verifyGovernanceReceipts: jest.fn(() => ({ valid: true, brokenIndex: -1, count: 3 })),
+    getUnhealthyChunks: jest.fn(() => []),
     ...overrides,
   };
 }
@@ -129,6 +131,24 @@ describe('exit codes', () => {
   it('rejects unknown commands and options', async () => {
     expect(await harness().run('nonsense')).toBe(1);
     expect(await harness().run('stats', '--nonsense')).toBe(1);
+  });
+
+  it.each([
+    [['store', 'The', 'meeting', 'moved']],
+    [['delete', '--tags', 'work,', 'old', '--yes']],
+    [['export', 'a.json', 'b.json']],
+    [['i', 'stats']],
+  ])('refuses the surplus words of %j instead of ignoring them', async (args) => {
+    const cli = harness();
+    expect(await cli.run(...args)).toBe(1);
+    expect(cli.output.err).toContain('too many arguments');
+    expect(cli.settings).toHaveLength(0);
+  });
+
+  it('still explains a single command', async () => {
+    const cli = harness();
+    expect(await cli.run('help', 'list')).toBe(0);
+    expect(cli.output.out).toContain('--include-expired');
   });
 });
 
@@ -237,7 +257,7 @@ describe('configuration', () => {
       ['stats'], ['alerts'], ['list'], ['backup'], ['backups'], ['restore'], ['verify'],
       ['export', 'x.json'], ['import', 'x.json'], ['delete', '-d', 'x', '--yes'], ['redact', '-d', 'x', '--yes'],
     ]) {
-      const cli = harness({ env: { OPENAI_API_KEY: '' } });
+      const cli = harness({ env: { OPENAI_API_KEY: '', INFINITE_CONTEXT_BASE_PATH: os.tmpdir() } });
       expect(await cli.run(...args)).toBe(0);
     }
   });
@@ -334,6 +354,51 @@ describe('data commands', () => {
     expect(refused.context.initialize).not.toHaveBeenCalled();
   });
 
+  it('names the backup it restores when none is given', async () => {
+    const findLatestBackup = jest.fn(async () => ({ id: 'backup-7' }));
+    const cli = harness({ context: { findLatestBackup } });
+    expect(await cli.run('restore', '--from', '/copies', '--overwrite')).toBe(0);
+    expect(cli.output).toMatchObject({ out: 'Backup restored: backup-7\n', err: '' });
+    expect(findLatestBackup).toHaveBeenCalledWith(path.resolve('/copies'));
+    expect(cli.context.recoverFromBackup).toHaveBeenCalledWith({
+      backupId: 'backup-7', backupPath: path.resolve('/copies'), overwriteExisting: true,
+    });
+
+    const none = harness({ context: { findLatestBackup: jest.fn(async () => { throw new Error('No backup found'); }) } });
+    expect(await none.run('restore')).toBe(1);
+    expect(none.output.err).toContain('No backup found');
+    expect(none.context.recoverFromBackup).not.toHaveBeenCalled();
+  });
+
+  it('warns about memories that cannot be read, on standard error', async () => {
+    const getUnhealthyChunks = jest.fn(() => ['one', 'two', 'three', 'fo\u001bur', 'five'].map((id) => ({ id, reason: `${id} is damaged` })));
+    for (const args of [['list'], ['stats'], ['backup'], ['i']]) {
+      const cli = harness({ context: { getUnhealthyChunks }, input: '' });
+      expect(await cli.run(...args)).toBe(0);
+      expect(cli.output.err).toBe(
+        'Warning: 5 memories cannot be read:\n' +
+          '  one is damaged\n  two is damaged\n  three is damaged\n  and 2 more\n'
+      );
+      expect(cli.output.out).not.toContain('damaged');
+    }
+
+    const exported = harness({ context: { getUnhealthyChunks } });
+    expect(await exported.run('export', 'x.json')).toBe(1);
+    expect(exported.output.out).toContain('Exported 0 chunks');
+    expect(exported.output.err).toContain('Error: The export may be incomplete: 5 memories could not be read.');
+  });
+
+  it('says what a backup lacks', async () => {
+    const cli = harness({
+      context: { createBackup: jest.fn(async () => ({ id: 'backup-1', stats: { missingChunkCount: 2 } })) },
+    });
+    expect(await cli.run('backup')).toBe(0);
+    expect(cli.output).toEqual({
+      out: 'Backup created: backup-1\n',
+      err: 'Warning: the backup lacks 2 memories whose files are missing.\n',
+    });
+  });
+
   it('reports a broken receipt chain as a failure', async () => {
     const cli = harness({ context: { verifyGovernanceReceipts: jest.fn(() => ({ valid: false, brokenIndex: 1, count: 3 })) } });
     expect(await cli.run('verify')).toBe(1);
@@ -376,6 +441,22 @@ describe('interactive mode', () => {
     expect(cli.context.shutdown).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['"whole text"', 'whole text'],
+    ['"say "hi" now"', 'say "hi" now'],
+    ['"she said "hi""', 'she said "hi"'],
+    ["'it's fine'", "it's fine"],
+    ['" padded "', ' padded '],
+    ['"Yes" means "no"', '"Yes" means "no"'],
+    ['"A", "B"', '"A", "B"'],
+    ['"on"/"off"', '"on"/"off"'],
+    ['"open', '"open'],
+  ])('stores %s as %s', async (typed, stored) => {
+    const cli = harness({ input: `store ${typed}\n` });
+    expect(await cli.run('i')).toBe(0);
+    expect(cli.context.storeContent).toHaveBeenCalledWith(stored, expect.anything());
+  });
+
   it('ends at the end of the input, running a last line without a newline', async () => {
     const cli = harness({ input: 'store last' });
     expect(await cli.run('interactive')).toBe(0);
@@ -409,6 +490,62 @@ describe('signals', () => {
     // The next one must reach the default handler, which ends the process.
     expect(cli.signals.listenerCount('SIGINT')).toBe(0);
     expect(cli.signals.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it.each([
+    ['restore', ['restore', 'backup-1', '--overwrite'], 'recoverFromBackup', true],
+    ['backup', ['backup'], 'createBackup', { id: 'backup-1', stats: { missingChunkCount: 0 } }],
+    ['export', ['export', 'x.json'], 'exportChunks', { path: 'x.json', count: 0 }],
+  ] as const)('finishes a %s before it releases the store', async (what, args, method, result) => {
+    let finish = (_result: unknown) => {};
+    const cli = harness({ context: { [method]: jest.fn(() => new Promise((resolve) => { finish = resolve; })) } });
+    let ended = false;
+    const exitCode = cli.run(...args).finally(() => { ended = true; });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    cli.signals.emit('SIGINT');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ended).toBe(false);
+    expect(cli.locks).toHaveLength(1);
+    expect(cli.context.shutdown).not.toHaveBeenCalled();
+    expect(cli.output.err).toContain(`Finishing the ${what} first`);
+
+    finish(result);
+    expect(await exitCode).toBe(130);
+    expect(cli.locks).toEqual([]);
+  });
+
+  it('reports a restore that fails after an interruption, and still releases the store first', async () => {
+    let fail = (_error: Error) => {};
+    const cli = harness({ context: { recoverFromBackup: jest.fn(() => new Promise((_, reject) => { fail = reject; })) } });
+    cli.deps.lock = async (directory) => {
+      cli.locks.push(directory);
+      return async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        cli.locks.pop();
+      };
+    };
+    const exitCode = cli.run('restore', 'backup-1');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    cli.signals.emit('SIGTERM');
+    fail(new Error('disk full'));
+    expect(await exitCode).toBe(143);
+    expect(cli.output.err.match(/Error: disk full/g)).toHaveLength(1);
+    expect(cli.locks).toEqual([]);
+  });
+
+  it('does not start a restore that was interrupted before', async () => {
+    const cli = harness({
+      env: { INFINITE_CONTEXT_BASE_PATH: os.tmpdir() },
+      context: {
+        findLatestBackup: jest.fn(async () => {
+          cli.signals.emit('SIGINT');
+          return { id: 'backup-1' };
+        }),
+      },
+    });
+    cli.deps.lock = async () => () => new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await cli.run('restore', '--overwrite')).toBe(130);
+    expect(cli.context.recoverFromBackup).not.toHaveBeenCalled();
   });
 
   it('reports Ctrl-C at the prompt, which a terminal delivers as input', async () => {
@@ -472,7 +609,8 @@ describe('with a real store', () => {
 
     expect((await command('backups')).out).toContain('1 backup found.');
     expect(await command('restore')).toMatchObject({ exitCode: 1, err: expect.stringContaining('Use --overwrite') });
-    expect(await command('restore', '--overwrite')).toMatchObject({ exitCode: 0 });
+    const [backup] = readdirSync(path.join(directory, 'data', 'backups'));
+    expect(await command('restore', '--overwrite')).toMatchObject({ exitCode: 0, out: `Backup restored: ${backup}\n` });
     expect((await command('list')).out).toContain(text);
   });
 
@@ -483,6 +621,21 @@ describe('with a real store', () => {
     expect((await command('list')).exitCode).toBe(1);
     expect(await command('restore', '--overwrite')).toMatchObject({ exitCode: 0 });
     expect((await command('list')).out).toContain('kept');
+  });
+
+  it('does not pass over a damaged memory in silence', async () => {
+    await command('store', 'intact');
+    await command('store', 'damaged');
+    const storage = path.join(directory, 'data', 'storage');
+    const [file] = readdirSync(storage).filter((name) => readFileSync(path.join(storage, name), 'utf8').includes('damaged'));
+    appendFileSync(path.join(storage, file), 'x');
+
+    const listed = await command('list');
+    expect(listed).toMatchObject({ exitCode: 0, out: expect.stringContaining('1 chunk:') });
+    expect(listed.err).toMatch(/^Warning: 1 memory cannot be read/);
+    expect((await command('export', path.join(directory, 'out.json'))).exitCode).toBe(1);
+    rmSync(path.join(storage, file));
+    expect((await command('backup')).err).toContain('the backup lacks 1 memory');
   });
 
   it('keeps every memory when commands run at the same time', async () => {
@@ -503,7 +656,40 @@ describe('with a real store', () => {
     const releaseAgain = await lockDirectory(directory, 0);
     expect(JSON.parse(readFileSync(lockPath, 'utf8')).pid).toBe(process.pid);
     await releaseAgain();
-    expect(existsSync(lockPath)).toBe(false);
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('takes over from a killed process that had the same number, as in a restarted container', async () => {
+    writeFileSync(path.join(directory, 'cli.lock'), JSON.stringify({ pid: process.pid, host: os.hostname(), id: 'gone' }));
+    const release = await lockDirectory(directory, 0);
+    await expect(lockDirectory(directory, 0)).rejects.toThrow('Another infinite-context command');
+    await release();
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('gives a stale lock to one of several runs that want it', async () => {
+    const { pid } = spawnSync(process.execPath, ['-e', '']);
+    for (let round = 0; round < 10; round++) {
+      writeFileSync(path.join(directory, 'cli.lock'), JSON.stringify({ pid, host: os.hostname(), id: 'gone' }));
+      let holders = 0;
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        const release = await lockDirectory(directory);
+        expect(++holders).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        holders--;
+        await release();
+      }));
+    }
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('names both files when a run was killed while it removed a stale lock', async () => {
+    const { pid } = spawnSync(process.execPath, ['-e', '']);
+    const lockPath = path.join(directory, 'cli.lock');
+    for (const file of [lockPath, `${lockPath}.takeover`]) {
+      writeFileSync(file, JSON.stringify({ pid, host: os.hostname(), id: 'gone' }));
+    }
+    await expect(lockDirectory(directory, 0)).rejects.toThrow(`delete ${lockPath} and ${lockPath}.takeover.`);
   });
 });
 

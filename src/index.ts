@@ -9,7 +9,7 @@ import { OpenAI } from 'openai';
 import os from 'os';
 import path from 'path';
 import type { JsonWebKey } from 'crypto';
-import { CategorizationThresholds, categoryKey } from './categorization/models/CategoryModel.js';
+import { CategorizationResult, CategorizationThresholds, categoryKey } from './categorization/models/CategoryModel.js';
 import { PromptCategorizer } from './categorization/PromptCategorizer.js';
 import { Bucket } from './core/Bucket.js';
 import { definedProps } from './core/ChunkUtils.js';
@@ -45,6 +45,7 @@ import * as backups from './utils/BackupManager.js';
 import * as portability from './utils/DataPortability.js';
 import * as indexes from './utils/IndexManager.js';
 import { integrityVerifier, VerificationResult } from './utils/IntegrityVerifier.js';
+import { isTombstone } from './utils/MemorySafety.js';
 
 // Core components
 export {
@@ -77,13 +78,14 @@ export * from './core/types.js';
 
 // Governance
 export * from './governance/GovernanceReceipts.js';
-export * from './utils/MemorySafety.js';
+export { isExpired, isOnLegalHold, isRetrievable, isTombstone, REDACTED_TEXT } from './utils/MemorySafety.js';
 
 // Storage providers
 export type { StorageProvider } from './providers/StorageProvider.js';
 export { LocalStorageProvider, type LocalStorageProviderOptions } from './providers/LocalStorageProvider.js';
 export {
   GoogleDriveProvider,
+  type GoogleDriveClient,
   type GoogleDriveCredentials,
   type GoogleDriveProviderOptions,
 } from './providers/GoogleDriveProvider.js';
@@ -238,11 +240,11 @@ export class InfiniteContext {
     this.profileExtractor = new ProfileMemoryExtractor({ profilePrivacy: options.profileMemory });
     this.storageProviders = [...(options.storageProviders ?? [])];
     this.memoryManager = this.createMemoryManager();
-    if (options.profileMemory) this.memoryManager.setProfilePrivacy(options.profileMemory);
   }
 
-  private createMemoryManager(): MemoryManager {
+  private createMemoryManager(privacy = this.options.profileMemory): MemoryManager {
     const manager = new MemoryManager({ basePath: this.basePath, embeddingFunction: this.embeddingFunction });
+    if (privacy) manager.setProfilePrivacy(privacy);
     this.alertHandlers.forEach(handler => manager.addAlertHandler(handler));
     for (const provider of this.storageProviders) {
       if (!manager.addStorageProvider(provider)) {
@@ -287,22 +289,26 @@ export class InfiniteContext {
   }
 
   private async open(options: InitializeOptions): Promise<void> {
+    // Both refuse invalid settings, which must happen before the store is open.
+    if (options.memoryMonitoringConfig) this.memoryManager.configureMemoryMonitoring(options.memoryMonitoringConfig);
+    const categorizer = this.createCategorizer(options);
+
     await this.memoryManager.initialize();
     this.syncProfilePrivacy();
-    if (options.enableMemoryMonitoring) {
-      this.memoryManager.startMemoryMonitoring(options.memoryMonitoringConfig);
-    }
+    if (options.enableMemoryMonitoring) this.memoryManager.startMemoryMonitoring();
+    await categorizer?.initialize();
+    this.promptCategorizer = categorizer;
+  }
 
-    if (options.initializeCategorizer !== false && this.embeddingFunction) {
-      const settings = { ...definedProps(this.options.categorizerOptions ?? {}), ...definedProps(options.categorizerOptions ?? {}) };
-      this.promptCategorizer = new PromptCategorizer(this.memoryManager, {
-        cacheOptions: { maxSize: settings.cacheSize ?? 1000, expirationMs: settings.cacheExpiration ?? 24 * 60 * 60 * 1000 },
-        embeddingFunction: this.embeddingFunction,
-        enableLearning: settings.enableLearning !== false,
-        defaultThresholds: settings.defaultThresholds,
-      });
-      await this.promptCategorizer.initialize();
-    }
+  private createCategorizer(options: InitializeOptions): PromptCategorizer | undefined {
+    if (options.initializeCategorizer === false || !this.embeddingFunction) return undefined;
+    const settings = { ...definedProps(this.options.categorizerOptions ?? {}), ...definedProps(options.categorizerOptions ?? {}) };
+    return new PromptCategorizer(this.memoryManager, {
+      cacheOptions: { maxSize: settings.cacheSize ?? 1000, expirationMs: settings.cacheExpiration ?? 24 * 60 * 60 * 1000 },
+      embeddingFunction: this.embeddingFunction,
+      enableLearning: settings.enableLearning !== false,
+      defaultThresholds: settings.defaultThresholds,
+    });
   }
 
   /**
@@ -316,6 +322,8 @@ export class InfiniteContext {
 
   /** Flush, stop monitoring and disconnect storage. The instance cannot be used afterwards. */
   public async shutdown(): Promise<void> {
+    // Recovering a backup afterwards must not open the store again.
+    this.initializedWith = undefined;
     await this.memoryManager.shutdown();
   }
 
@@ -346,12 +354,14 @@ export class InfiniteContext {
     const chunk = await this.createChunk(content, { source: 'user-input', ...options.metadata, domain }, options);
     const profile = options.extractProfile ? this.extractProfile(content, chunk, options.userId) : null;
 
-    const bucket = this.findNamedBucket(name, domain) ?? this.memoryManager.createBucket({
+    const existing = this.findNamedBucket(name, domain);
+    const bucket = existing ?? this.memoryManager.createBucket({
       name,
       domain,
       description: `Automatically created bucket for ${name} (${domain})`,
     });
     await this.persist(bucket, chunk, profile, options.preferredTier);
+    if (!existing) this.promptCategorizer?.addCategory(bucket);
     return chunk.id;
   }
 
@@ -361,7 +371,8 @@ export class InfiniteContext {
    * The episode is filed under domain, category and trace. It goes to the bucket
    * named by `overrideBucket`, else by a `domain` and `category` in the metadata,
    * else to the one the categorizer matched, else to labels inferred from the
-   * prompt. A custom memory extractor receives these as hints and decides itself.
+   * prompt. A match that contradicts the metadata is not used. A custom memory
+   * extractor receives these as hints and decides itself.
    *
    * @returns The ID of the created chunk
    */
@@ -371,13 +382,16 @@ export class InfiniteContext {
     }
     const { overrideBucket, metadata = {} } = options;
     const categorization = await this.promptCategorizer.categorize(prompt, output);
-    const matched = categorization.strategy === 'default'
-      ? undefined
-      : { name: categorization.bucketName, domain: categorization.bucketDomain };
-
+    const chosen = {
+      domain: overrideBucket?.domain ?? (metadata.domain || undefined),
+      category: overrideBucket?.name ?? (metadata.category || undefined),
+    };
+    const matched = this.usableMatch(categorization, chosen);
     const hints = {
-      domain: overrideBucket?.domain ?? (metadata.domain || matched?.domain),
-      category: overrideBucket?.name ?? (metadata.category || matched?.name),
+      domain: chosen.domain
+        ?? (matched ?? (chosen.category ? this.findNamedBucket(chosen.category) : undefined))?.getDomain(),
+      // A name inferred from another memory must not be copied into this one.
+      category: chosen.category ?? (matched?.hasDerivedName() ? undefined : matched?.getName()),
       memoryTrace: metadata.memoryTrace ?? metadata.trace ?? options.traceId ?? metadata.traceId,
     };
     const extracted = await this.memoryExtractor.extractMemory({
@@ -391,9 +405,8 @@ export class InfiniteContext {
     }
 
     // The default extractor turns hints into slugs; the bucket keeps its real name.
-    const decided = this.memoryExtractor instanceof DeterministicMemoryExtractor
-      ? hints
-      : { domain: overrideBucket?.domain, category: overrideBucket?.name };
+    const followsHints = this.memoryExtractor instanceof DeterministicMemoryExtractor;
+    const decided = followsHints ? hints : { domain: overrideBucket?.domain, category: overrideBucket?.name };
     const memory: ExtractedMemory = {
       ...extracted,
       domain: decided.domain ?? extracted.domain,
@@ -421,20 +434,38 @@ export class InfiniteContext {
     }, options);
     const profile = options.extractProfile ? this.extractProfile(prompt, chunk, options.userId) : null;
 
-    const bucket = this.resolveTraceBucket(memory, {
-      category: category !== hints.category,
-      trace: typeof hints.memoryTrace !== 'string',
+    // The match may have been erased or removed while models were running.
+    const isMatch = matched !== undefined && this.usableMatch(categorization, { domain }) === matched
+      && (category === matched.getName() || (followsHints && hints.category === undefined));
+    const nameIsDerived = category !== hints.category;
+    const existing = isMatch ? matched : this.findCategoryBucket(domain, category);
+    const categoryBucket = existing ?? this.createCategoryBucket(domain, category, nameIsDerived);
+    const traceIsDerived = typeof hints.memoryTrace !== 'string';
+    const bucket = findSubBucket(categoryBucket, memoryTrace, domain) ?? categoryBucket.addSubBucket({
+      name: memoryTrace, domain, description: `Memory trace: ${memoryTrace}`, isTrace: true, nameIsDerived: traceIsDerived,
     });
     await this.persist(bucket, chunk, profile, options.preferredTier);
 
     if (overrideBucket) {
       const target = categoryKey(overrideBucket.name, overrideBucket.domain);
       await this.promptCategorizer.updateCategories();
-      this.promptCategorizer.recordFeedback(
-        prompt, output, matched ? categoryKey(matched.name, matched.domain) : target, target
-      );
+      this.promptCategorizer.recordFeedback(prompt, output, categorization.bucketId ?? target, target);
+    } else if (!existing) {
+      this.promptCategorizer.addCategory(categoryBucket);
     }
     return chunk.id;
+  }
+
+  /** The bucket the categorizer matched, unless it was renamed since or contradicts what the caller chose. */
+  private usableMatch(
+    { bucketId, bucketName }: CategorizationResult,
+    chosen: { domain?: string; category?: string }
+  ): Bucket | undefined {
+    const bucket = bucketId === undefined ? undefined : this.memoryManager.getBucket(bucketId);
+    const isUsable = bucket?.getName() === bucketName
+      && (chosen.domain ?? bucket?.getDomain()) === bucket?.getDomain()
+      && (chosen.category ?? bucketName) === bucketName;
+    return isUsable ? bucket : undefined;
   }
 
   private async createChunk(content: string, metadata: ChunkMetadataInput, options: StoreOptions): Promise<Chunk> {
@@ -457,6 +488,7 @@ export class InfiniteContext {
       timestamp: metadata.timestamp,
     });
     if (profile) {
+      if (metadata.expiresAt) profile.expiresAt = metadata.expiresAt;
       metadata.profileMemoryIds = [profile.id];
       metadata.episodeId = episodeId;
     }
@@ -465,7 +497,10 @@ export class InfiniteContext {
 
   private async persist(bucket: Bucket, chunk: Chunk, profile: UserProfileMemory | null, tier?: StorageTier): Promise<void> {
     await this.memoryManager.addAndStoreChunk(bucket, chunk, tier);
-    if (profile) await this.memoryManager.storeUserProfileMemory(profile);
+    if (!profile) return;
+    // Whoever erased the memory while it was being saved meant its profile too.
+    const stored = this.memoryManager.findChunk(chunk.id);
+    if (stored && !isTombstone(stored.chunk)) await this.memoryManager.storeUserProfileMemory(profile);
   }
 
   /** Apply the profile privacy settings to attributes any extractor returned. */
@@ -483,33 +518,38 @@ export class InfiniteContext {
     return buckets;
   }
 
-  /** The bucket callers mean by a name and domain. Inferred names are never meant. */
-  private findNamedBucket(name: string, domain: string): Bucket | undefined {
-    return this.allBuckets()
-      .find(bucket => bucket.getName() === name && bucket.getDomain() === domain && !bucket.hasDerivedName());
+  /** The bucket callers mean by a name, in one domain or any. Inferred names are never meant. */
+  private findNamedBucket(name: string, domain?: string): Bucket | undefined {
+    return this.allBuckets().find(bucket => bucket.getName() === name && !bucket.hasDerivedName()
+      && (domain === undefined || bucket.getDomain() === domain));
+  }
+
+  private findDomainBucket(domain: string): Bucket | undefined {
+    return Array.from(this.memoryManager.getBuckets().values())
+      .find(bucket => bucket.getName() === domain && bucket.getDomain() === domain);
+  }
+
+  /** The bucket already known by a category and domain, wherever it is, or the one in the domain's bucket. */
+  private findCategoryBucket(domain: string, category: string): Bucket | undefined {
+    const domainBucket = this.findDomainBucket(domain);
+    const named = this.findNamedBucket(category, domain);
+    // A category called like its domain is not the domain.
+    if (named && named !== domainBucket) return named;
+    return (domainBucket && findSubBucket(domainBucket, category, domain)) ?? named;
+  }
+
+  private createCategoryBucket(domain: string, category: string, nameIsDerived: boolean): Bucket {
+    const domainBucket = this.findDomainBucket(domain)
+      ?? this.memoryManager.createBucket({ name: domain, domain, description: `Memory domain: ${domain}` });
+    return domainBucket.addSubBucket({ name: category, domain, description: `Memory category: ${category}`, nameIsDerived });
   }
 
   /**
-   * Find or create the bucket of a memory trace: below the bucket already known
-   * by that category and domain, or else in domain -> category -> trace.
+   * Stored memories that cannot be read now, and why: their provider is offline
+   * or their file is missing or damaged. They are left out of everything else.
    */
-  private resolveTraceBucket(
-    { domain, category, memoryTrace }: ExtractedMemory,
-    derived: { category: boolean; trace: boolean }
-  ): Bucket {
-    const subBucket = (parent: Bucket, name: string, kind: string, nameIsDerived: boolean): Bucket =>
-      Array.from(parent.getSubBuckets().values())
-        .find(bucket => bucket.getName() === name && bucket.getDomain() === domain)
-      ?? parent.addSubBucket({ name, domain, description: `Memory ${kind}: ${name}`, ...(nameIsDerived ? { nameIsDerived } : {}) });
-
-    let categoryBucket = derived.category ? undefined : this.findNamedBucket(category, domain);
-    if (!categoryBucket) {
-      const domainBucket = Array.from(this.memoryManager.getBuckets().values())
-        .find(bucket => bucket.getName() === domain && bucket.getDomain() === domain)
-        ?? this.memoryManager.createBucket({ name: domain, domain, description: `Memory domain: ${domain}` });
-      categoryBucket = subBucket(domainBucket, category, 'category', derived.category);
-    }
-    return subBucket(categoryBucket, memoryTrace, 'trace', derived.trace);
+  public getUnhealthyChunks(): ReturnType<MemoryManager['getUnhealthyChunks']> {
+    return this.memoryManager.getUnhealthyChunks();
   }
 
   /** Let the categorizer pick up the current buckets and their content. */
@@ -751,6 +791,7 @@ export class InfiniteContext {
     return backups.createBackup({
       ...options,
       basePath: this.basePath,
+      localStoragePath: this.localStoragePaths().local,
       backupPath: options.backupPath ?? this.defaultBackupPath(),
     });
   }
@@ -765,12 +806,14 @@ export class InfiniteContext {
   public async recoverFromBackup(options: backups.RecoveryOptions = {}): Promise<boolean> {
     const targetPath = path.resolve(options.targetPath ?? this.basePath);
     const recovery = { ...options, targetPath, backupPath: options.backupPath ?? this.defaultBackupPath() };
-    if (targetPath !== path.resolve(this.basePath) || !this.initializedWith) {
-      return backups.recoverFromBackup(recovery);
-    }
+    if (targetPath !== path.resolve(this.basePath)) return backups.recoverFromBackup(recovery);
 
-    const local = this.memoryManager.getStorageProvider('local');
-    if (local instanceof LocalStorageProvider) recovery.localStoragePath ??= local.getBasePath();
+    const { local, ...others } = this.localStoragePaths();
+    recovery.localStoragePath ??= local;
+    recovery.localStoragePaths = { ...others, ...recovery.localStoragePaths };
+    if (!this.initializedWith) return backups.recoverFromBackup(recovery);
+
+    const privacy = this.getProfilePrivacy();
     await this.memoryManager.shutdown().catch(error => {
       // Unfinished erasures are carried over; anything else is being replaced.
       console.warn('Recovering although not all changes were saved:', error instanceof Error ? error.message : error);
@@ -778,19 +821,26 @@ export class InfiniteContext {
     try {
       await backups.recoverFromBackup(recovery);
     } catch (error) {
-      await this.reopen().catch(() => { /* The failed recovery is the error to report. */ });
+      // The store is as it was, and so are settings changed since it was opened.
+      await this.reopen(privacy).catch(() => { /* The failed recovery is the error to report. */ });
       throw error;
     }
     await this.reopen();
     return true;
   }
 
+  /** Where the local providers of this instance keep their blobs, by provider ID. */
+  private localStoragePaths(): Record<string, string> {
+    return Object.fromEntries(Array.from(this.memoryManager.getStorageProviders())
+      .flatMap(([id, provider]) => (provider instanceof LocalStorageProvider ? [[id, provider.getBasePath()]] : [])));
+  }
+
   /** Open the store anew. If that fails, `initialize()` can be tried again. */
-  private async reopen(): Promise<void> {
+  private async reopen(privacy?: UserProfilePrivacySettings): Promise<void> {
     const options = this.initializedWith;
     this.initializedWith = undefined;
     this.promptCategorizer = undefined;
-    this.memoryManager = this.createMemoryManager();
+    this.memoryManager = this.createMemoryManager(privacy);
     await this.open(options ?? {});
     this.initializedWith = options;
   }
@@ -798,6 +848,11 @@ export class InfiniteContext {
   /** List available backups, newest first. */
   public async listBackups(backupPath?: string): Promise<backups.BackupMetadata[]> {
     return backups.listBackups(backupPath ?? this.defaultBackupPath());
+  }
+
+  /** The backup that `recoverFromBackup()` uses when none is named. Throws if there is none. */
+  public async findLatestBackup(backupPath?: string): Promise<backups.BackupMetadata> {
+    return backups.findLatestBackup(backupPath ?? this.defaultBackupPath(), this.basePath);
   }
 
   /** Delete a backup. Returns false if it does not exist. */
@@ -868,6 +923,11 @@ export class InfiniteContext {
   public async getOptimalIndexParams(size: number, dimension: number, memoryBudget?: number): Promise<indexes.IndexParams> {
     return indexes.getOptimalIndexParams(size, dimension, memoryBudget);
   }
+}
+
+function findSubBucket(parent: Bucket, name: string, domain: string): Bucket | undefined {
+  return Array.from(parent.getSubBuckets().values())
+    .find(bucket => bucket.getName() === name && bucket.getDomain() === domain);
 }
 
 function createOpenAIEmbedding(openai: OpenAI, model: string = 'text-embedding-3-small'): EmbeddingFunction {

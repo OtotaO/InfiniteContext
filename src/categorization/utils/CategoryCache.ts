@@ -58,10 +58,6 @@ export class CategoryCache {
     if (this.cache.size > this.pruneAbove) this.prune(promptHash);
   }
 
-  delete(promptHash: string): boolean {
-    return this.cache.delete(promptHash);
-  }
-
   clear(): void {
     this.cache.clear();
   }

@@ -10,6 +10,8 @@ export function clonePlain<T>(value: T): T {
     if (prototype === Object.prototype || prototype === null) {
       const copy: Record<string, unknown> = {};
       for (const [key, entry] of Object.entries(value)) {
+        // Assigning this key, which parsed JSON can hold, would change the prototype.
+        if (key === '__proto__') continue;
         copy[key] = clonePlain(entry);
       }
       return copy as T;

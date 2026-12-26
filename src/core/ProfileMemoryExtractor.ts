@@ -20,13 +20,40 @@ export interface ProfileMemoryExtractorOptions {
 }
 
 const MAX_VALUE_LENGTH = 120;
-const NOT_IN_WORD = "(?<![\\p{L}\\p{N}\\p{M}_'])";
-/** Words that make the clause after them a question, a condition or a hypothetical. */
-const NOT_ASSERTED = /(?:^|[^\p{L}'])(?:do|did|does|should|would|will|shall|can|could|may|might|must|am|if|whether|unless|what|why|how|when|where|which|who|whom)$/iu;
+/** Put before "I" and "my" in quoted text, where they are not the user's. A private-use character. */
+const QUOTED_MARK = '\uE000';
+/** Start of a word, for lead-ins: never inside quoted text. */
+export const WORD_START = `(?<![\\p{L}\\p{N}\\p{M}_'${QUOTED_MARK}])`;
+const FIRST_PERSON = new RegExp(`${WORD_START}(I|my)(?![\\p{L}\\p{N}\\p{M}_])`, 'giu');
+/** Text in quotation marks or code, and quoted lines of a mail. A quotation left open runs to the end. */
+const QUOTED = new RegExp([
+  // Not the inches in 27".
+  '(?<![\\p{L}\\p{N}])"[^"]*',
+  '“[^“”]*',
+  '«[^«»]*',
+  // An apostrophe inside a word closes nothing.
+  "(?<![\\p{L}\\p{N}\\p{M}'])'(?:[^'\\n]|(?<=\\p{L})'(?=\\p{L}))+(?<=\\S)'",
+  '```[\\s\\S]*?(?:```|$)',
+  '`[^`\\n]*',
+  '(?:^|\\n)[ \\t]*>[^\\n]*',
+].map(quotation => `(?:${quotation})["”»\`]?`).join('|'), 'gu');
+/** Words that may open a clause without changing what it states. */
+const OPENER = /(?:^|[^\p{L}'])(?:well|also|actually|honestly|personally|generally|usually|now|yes|no|ok(?:ay)?|(?:hi|hello|hey)(?:\s+\p{L}+)?)$/iu;
+/**
+ * What precedes a clause that stands on its own: nothing, a list marker, a comma
+ * or the like, or a conjunction.
+ */
+const CLAUSE_START = /(?:^(?:[*•]|\d+\))?|[,;\u2013\u2014-]|(?:^|[^\p{L}'])(?<!(?:not|as)\s)(?:and|but|because|so|though|although|since))$/iu;
+/** "Translate this: Hi Ann, I need a refund": what a colon introduces may be anybody's words. */
+const INTRODUCED = /:(?=\s|$)/;
+const HYPOTHETICAL = /^(?:what\s+if|if|unless|whether|when(?:ever)?|suppose|imagine|pretend|assume)(?![\p{L}'])/iu;
 /** Where the question starts in "I like tea, what should I try?". */
 const TRAILING_QUESTION = /[,;]\s+(?:(?:and|so|but)\s+)?(?:what|why|how|when|where|which|who|do|does|did|is|are|am|can|could|would|should|will|have|has|any)(?![\p{L}'])/iu;
 /** A second statement in the same sentence starts its own fact. */
 const NEXT_STATEMENT = "(?=[,;]?\\s+(?:and|but|because|so|though|although)\\s+(?:I|my)(?![\\p{L}\\p{N}])|$)";
+
+/** Says nothing without its context, or tells the assistant what to do. */
+const NOT_A_FACT = /^(?:it|this|that|you(?:\s+to\s.*)?)$/isu;
 
 /** Something the user stated about themselves. */
 export interface UserStatement {
@@ -39,27 +66,68 @@ export interface UserStatement {
 /**
  * Find "<lead-in> <value>" statements in the user's own words, e.g. "I prefer"
  * followed by "tea". Values end with the sentence, keep dots inside tokens
- * ("Node.js", "3.5"), and are never taken from questions or conditions.
+ * ("Node.js", "3.5"), and are never taken from questions, conditions, quotations
+ * or what somebody is said to think.
  *
- * @param leadIn - Regular expression source, matched ignoring case; blanks in it
- *   must be written as `\\s+`
+ * @param leadIn - Regular expression source, starting with "I" or "my" and matched
+ *   ignoring case; blanks in it must be written as `\\s+`
  */
 export function findUserStatements(text: string, leadIn: string): UserStatement[] {
-  const pattern = new RegExp(`${NOT_IN_WORD}(?:${leadIn})\\s+(.+?)${NEXT_STATEMENT}`, 'giu');
+  const pattern = new RegExp(`${WORD_START}(?:${leadIn})\\s+(.+?)${NEXT_STATEMENT}`, 'giu');
   const statements: UserStatement[] = [];
-  for (const sentence of assertedSentences(text)) {
-    for (const match of sentence.matchAll(pattern)) {
-      if (NOT_ASSERTED.test(sentence.slice(0, match.index).trimEnd())) continue;
-      const value = cleanValue(match[1]);
-      if (value) statements.push({ value, evidence: truncateText(match[0], 2 * MAX_VALUE_LENGTH) });
-    }
+  for (const match of matchStatements(assertedSentences(text), pattern)) {
+    const value = cleanValue(match[1]);
+    if (value) statements.push({ value, evidence: truncateText(unmark(match[0]), 2 * MAX_VALUE_LENGTH) });
   }
   return statements;
 }
 
+/** The sentences of a text, prepared for {@link matchStatements}. */
+export function userSentences(text: string): string[] {
+  const marked = normalizeApostrophes(text)
+    .replace(QUOTED, quotation => quotation.replace(FIRST_PERSON, `${QUOTED_MARK}$1`))
+    // A colon also introduces the next line, unless that is a list ("About me:").
+    .replace(/:\s*\n\s*(?![\s\d*•-])/g, ': ');
+  return splitSentences(marked);
+}
+
+/**
+ * Matches of a pattern where the user speaks for themselves: "I like tea", but not
+ * "she says I like tea" or "pretend I like tea". The pattern must be global and
+ * start with "I" or "my".
+ */
+export function matchStatements(sentences: string[], pattern: RegExp): RegExpMatchArray[] {
+  return sentences.flatMap(sentence => {
+    const starts = statementStarts(sentence);
+    return Array.from(sentence.matchAll(pattern)).filter(match => starts.has(match.index));
+  });
+}
+
+/** Where "I" or "my" begins a clause that stands on its own. */
+function statementStarts(sentence: string): Set<number> {
+  const starts = new Set<number>();
+  let previous = 0;
+  let introduced = false;
+  let stated = !HYPOTHETICAL.test(sentence);
+  for (const { index, 1: word } of sentence.matchAll(FIRST_PERSON)) {
+    const before = sentence.slice(previous, index).trimEnd().replace(OPENER, '').trimEnd();
+    // "She says I nag and I snore": what "and" adds is said by the same person.
+    introduced ||= INTRODUCED.test(before);
+    const isStart = !introduced && CLAUSE_START.test(before) && (stated || !/(?:^|\s)and$/i.test(before));
+    if (isStart) starts.add(index);
+    if (word.toLowerCase() === 'i') stated = isStart;
+    previous = index;
+  }
+  return starts;
+}
+
+function unmark(text: string): string {
+  return text.replaceAll(QUOTED_MARK, '');
+}
+
 /** The sentences that state something: questions are cut to the statement leading them, if any. */
 function assertedSentences(text: string): string[] {
-  return splitSentences(normalizeApostrophes(text)).flatMap(sentence => {
+  return userSentences(text).flatMap(sentence => {
     if (!/\?[!?."'”’)\]]*$/.test(sentence)) return [sentence];
     const question = sentence.search(TRAILING_QUESTION);
     return question > 0 ? [sentence.slice(0, question)] : [];
@@ -67,8 +135,8 @@ function assertedSentences(text: string): string[] {
 }
 
 function cleanValue(value: string): string {
-  const cleaned = value.replace(/^[\s:"“'‘]+|[\s.,:;!?…。！？"”'’]+$/gu, '');
-  return /[\p{L}\p{N}]/u.test(cleaned) ? truncateText(cleaned, MAX_VALUE_LENGTH) : '';
+  const cleaned = unmark(value).replace(/^[\s:"“'‘]+|[\s.,:;!?…。！？"”'’]+$/gu, '');
+  return /[\p{L}\p{N}]/u.test(cleaned) && !NOT_A_FACT.test(cleaned) ? truncateText(cleaned, MAX_VALUE_LENGTH) : '';
 }
 
 const FIELD_PATTERNS: Array<{ category: UserProfileMemoryFieldCategory; key: string; confidence: number; leadIn: string }> = [

@@ -6,7 +6,7 @@
  * half-written manifest or blob behind.
  */
 
-import { promises as fs } from 'fs';
+import { promises as fs, Stats } from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
 
@@ -32,18 +32,27 @@ export async function ensurePrivateDir(dir: string): Promise<void> {
  * Replace a file atomically: write a private temporary file next to it, then
  * rename it over the target. The temporary file is removed on failure. Once this
  * resolves, a power loss does not bring back the previous content.
+ *
+ * @param onReplaced - Told what the file looks like as soon as it is in place
  */
-export async function writeFileAtomic(filePath: string, data: string | Buffer): Promise<void> {
+export async function writeFileAtomic(
+  filePath: string,
+  data: string | Buffer,
+  onReplaced?: (stats: Stats) => void
+): Promise<void> {
+  let stats: Stats;
   const tempPath = `${filePath}${TEMP_MARKER}${randomUUID()}`;
   try {
     const handle = await fs.open(tempPath, 'wx', PRIVATE_FILE_MODE);
     try {
       await handle.writeFile(data);
       await handle.sync();
+      stats = await handle.stat();
     } finally {
       await handle.close();
     }
     await fs.rename(tempPath, filePath);
+    onReplaced?.(stats);
     await syncDirectory(path.dirname(filePath));
   } catch (error) {
     await fs.rm(tempPath, { force: true }).catch(() => {});

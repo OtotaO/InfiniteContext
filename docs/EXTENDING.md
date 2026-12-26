@@ -46,7 +46,7 @@ const context = new InfiniteContext({
 });
 ```
 
-The stored text is sent to this client. To use another kind of model, wrap it in an object with that method. To do without, leave `llmClient` and `openai` out, or pass `summarize: false` when storing.
+The client is used by `context.summarize()` and by `importChunks({ generateSummaries: true })`, which send it the text concerned. Storing never does: the summary kept with a memory is extracted from its text without a model. To use another kind of model, wrap it in an object with that method.
 
 ## Storage providers
 
@@ -108,11 +108,11 @@ What the manager relies on:
 - **Erasure is real.** `delete` must not merely move to a trash. If `update` leaves the old content behind for a while, as versioned stores do, set `retainsPreviousVersions = true`: erasures then store a new object and delete the old one. A bucket with versioning (S3, for example) needs its versions deleted by `delete` as well.
 - **`connect` returns false on failure**, with the reason in the optional `getLastError()`. Leave credentials out of it.
 - **Keys are data, not paths.** They come back from a file on disk, so validate them before using them in a path or URL.
-- Chunk content is personal data. Do not log it. The second argument of `store` holds only `chunkId` and `chunkHash`.
+- Chunk content is personal data. Do not log it. The second argument of `store` holds only the chunk's `id` and `hash`.
 
 ## Memory extractors
 
-A `MemoryExtractor` decides how a prompt and its output are filed: domain, category, trace and profile attributes. The built-in one works by rules, without a model.
+A `MemoryExtractor` decides how a prompt and its output are filed: domain, category, trace and profile attributes. The built-in one works by rules, without a model. As profile attributes it records a name given with "my name is" and preferences stated with "I like", "I prefer" or "my preference is".
 
 ```typescript
 import { InfiniteContext, MemoryExtractor } from '@ototao/infinite-context';
@@ -145,6 +145,8 @@ import { errorHandler } from '@ototao/infinite-context';
 context.addMemoryAlertHandler((alert) => notify(alert.message));
 errorHandler.addErrorListener((error) => report(error.code));
 ```
+
+Both may be asynchronous. A handler that fails is reported and does not affect the others.
 
 See [Memory monitoring](MEMORY_MONITORING.md) and [Errors](API.md#errors).
 
