@@ -64,6 +64,10 @@ describe('ProfileMemoryExtractor', () => {
     '“Well, I love it.\n\n“And I always sing.”',
     'The letter begins "Dear Tom, I love the plan',
     '> Well, I always lose at poker\nHow should I reply?',
+    'Please correct „Well, I like green tea“ for me',
+    'Please translate „Well, I like green tea” for me',
+    'Please translate „Well, I like green tea" for me',
+    'Please correct »Well, I like green tea« for me',
     'What does this do?\n```\n// TODO\nI need coffee\n```',
     // Introduced by a colon
     'Translate to French:\nI love lanterns',
@@ -100,6 +104,9 @@ describe('ProfileMemoryExtractor', () => {
     ['I love "The Wire"', ['The Wire']],
     ['I love the song "You and I"', ['the song "You and I']],
     ['He said "stop". I like silence.', ['silence']],
+    ['„Hallo“ is all he said. I like silence.', ['silence']],
+    ['„Hallo" is all he said. I like silence.', ['silence']],
+    ['Open Settings » Privacy. I like silence. Then go « Back.', ['silence']],
     ['I own a 27" screen. I like the Jones\' dog, and I love Rock \'n\' Roll', ["the Jones' dog", "Rock 'n' Roll"]],
   ])('still finds what the user states: %j', (content, expected) => {
     expect(values(content)).toEqual(expected);
@@ -118,6 +125,12 @@ describe('ProfileMemoryExtractor', () => {
   it('separates statements in one sentence, drops repeats and courtesies', () => {
     expect(values('I like tea and I like jazz. I like tea.')).toEqual(['tea', 'jazz']);
     expect(values('I am happy to help')).toEqual([]);
+  });
+
+  it('reads many blank lines after a colon in linear time', () => {
+    const start = Date.now();
+    expect(values(`Fix this:${'\n'.repeat(20_000)}- I like tea`)).toEqual(['tea']);
+    expect(Date.now() - start).toBeLessThan(1000);
   });
 
   it('cuts very long values at a word', () => {

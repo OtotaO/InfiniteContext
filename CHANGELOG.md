@@ -6,7 +6,7 @@ The whole repository was audited; [docs/AUDIT.md](docs/AUDIT.md) lists what was 
 
 ### Upgrading
 
-Stores written by earlier versions open unchanged. Backups made by earlier versions are refused: they never contained any memories. Make a new one.
+Stores written by earlier versions open unchanged. Open them once with all their providers connected, so that later erasures can find every memory. Backups made by earlier versions are refused: they never contained any memories. Make a new one.
 
 **Behaviour**
 
@@ -14,10 +14,13 @@ Stores written by earlier versions open unchanged. Backups made by earlier versi
 - `importChunks` skips memories that are already stored unless `onConflict` says otherwise.
 - `initialize()` rejects if the store's storage folder is missing, or if Google Drive was requested and cannot be connected.
 - `flush()` and `shutdown()` reject when a change could not be saved, for example while an erasure waits for a provider.
-- `redactMemories` and `deleteMemories` skip memories on legal hold and report them as `held`. They reject a filter that is present but undefined or empty.
+- `redactMemories` and `deleteMemories` skip memories on legal hold and report them as `held`. They reject a filter that is present but undefined or empty, or unknown, and so does `exportMemories`.
 - Content on legal hold cannot be overwritten, and erased content cannot be stored again under its ID.
 - `exportChunks` compresses when the file name ends in `.gz`, unless `compress` is false.
-- Recovering a backup also removes what local providers added after it hold.
+- Recovering a backup also removes what local providers added after it hold. It refuses while the folder of a provider in the backup is missing.
+- `recoverFromBackup` on an instance refuses folders that the instance does not read, and a backup of another store that still uses the same folders.
+- Buckets cannot be changed after `shutdown()`, nor moved into another store.
+- An import files memories stored with `storePromptAndOutput` under their domain, category and trace again, instead of a root bucket named after the trace.
 - Above 2,000 memories, searches rank by weighted score as exact ones do, so results can differ.
 - A bare "no" is no longer read as an exclusion ("docker no space left"). Write "without", "with no" or a comma.
 - Command line: surplus words are an error, so quote text and values with spaces. `export` exits with code 1 if some memories could not be read. `restore` prints the ID of the backup. Problems that a command gets past appear on standard error. Ctrl-C lets a running backup, restore or export finish first; a second one ends it at once.

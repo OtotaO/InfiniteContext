@@ -117,6 +117,15 @@ describe('LocalStorageProvider', () => {
     expect((await provider.retrieve(location)).toString()).toBe('original');
   });
 
+  it('leaves nothing behind when a write fails after the file is in place', async () => {
+    const { open } = fs;
+    jest.spyOn(fs, 'open').mockImplementation((file, ...rest) =>
+      (file === base ? Promise.reject(Object.assign(new Error('too many open files'), { code: 'EMFILE' })) : open(file, ...rest)));
+    await expect(provider.store('private')).rejects.toThrow(/too many open files/);
+    expect(await fs.readdir(base)).toEqual([]);
+    expect(await used()).toBe(0);
+  });
+
   it('erases legacy sidecars and reports when one cannot be removed', async () => {
     const [first, second] = [await provider.store('1'), await provider.store('2')];
     const sidecar = (location: { key: string }) => path.join(base, `${location.key}.meta`);

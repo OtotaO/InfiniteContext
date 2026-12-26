@@ -108,10 +108,30 @@ not reach the storage layer. The first fix closes that gap.
 - Moving a sub-bucket left it under its old parent too.
 - Profile snippets without a `userId` came from every user.
 
+A second review of those fixes found more, now fixed too:
+
+- A chunk moved into a bucket that was removed meanwhile lost its only copy.
+- Attaching a bucket, or filling one before `initialize()`, could bring back
+  erased content or replace content on legal hold.
+- A bucket moved out of its store kept its content on disk after an erasure.
+- After an export and import, words of an erased prompt lived on as bucket names.
+- Recovery deleted blobs that the backup listed but lacked, and those of other
+  stores in a shared folder, and forgot erasures waiting for a missing folder.
+- Overlapping rebuilds of one index file could leave an older one in place.
+- An erasure with a misspelled filter name, or without a query, erased everything.
+- Recovering a copy of a store changed files of the original in folders that both
+  use.
+- A marker of an erased memory could carry text in its summaries.
+- Many nearly identical memories made others unfindable in the HNSW graph.
+
 ## Open
 
 - A crash between writing a chunk and saving the manifest can leave its file behind,
   unlisted ([limits](ARCHITECTURE.md#limits)).
+- Recovery only knows the local folders that the index, the backup or the caller
+  names. Memories in the folder of a provider that was removed from the store, or
+  whose index is lost, stay there without a message, and a backup made inside a
+  copy of a store can still be recovered over folders shared with the original.
 - Content, backups and exports are not encrypted.
 - Removing the newest receipts is not detectable from the store alone.
 - The manifest is rewritten as a whole on every change, which limits very large

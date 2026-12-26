@@ -161,6 +161,8 @@ export class LocalStorageProvider implements StorageProvider {
       try {
         await writeFileAtomic(filePath, data);
       } catch (error) {
+        // It may be in place already, and nobody will know of it.
+        await removeFile(filePath).catch(() => {});
         this.release(size);
         throw this.failure('write', key, error);
       }

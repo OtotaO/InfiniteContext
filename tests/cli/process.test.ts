@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import os from 'os';
 import path from 'path';
 import ts from 'typescript';
-import { InfiniteContext } from '../../src/index.js';
+import { InfiniteContext, LocalStorageProvider, StorageTier } from '../../src/index.js';
 
 const root = path.resolve(__dirname, '../..');
 
@@ -60,5 +60,40 @@ describe('src/cli.ts', () => {
     expect(run('restore', newer.id, '--overwrite')).toEqual({
       status: 1, stdout: '', stderr: `Error: Recovery failed: Backup ${newer.id} has damaged metadata\n`,
     });
+  });
+
+  it('restores a damaged index without a second copy of memories that are on another disk', async () => {
+    const store = path.join(directory, 'damaged');
+    const disk = path.join(directory, 'disk');
+    // Memories meant for the cloud go to the second provider.
+    const archive = Object.assign(new LocalStorageProvider(disk, { id: 'archive' }), { getTier: () => StorageTier.CLOUD });
+    const open = async () => {
+      const context = new InfiniteContext({
+        basePath: store, embeddingFunction: async (text) => [text.length, 1], storageProviders: [archive],
+      });
+      await context.initialize({ initializeCategorizer: false });
+      return context;
+    };
+    const first = await open();
+    await first.storeContent('archived memory', { summarize: false, preferredTier: StorageTier.CLOUD });
+    const { id } = await first.createBackup();
+    await first.storeContent('stored later', { summarize: false, preferredTier: StorageTier.CLOUD });
+    await first.shutdown();
+    writeFileSync(path.join(store, 'manifest.json'), '{');
+
+    expect(run('--base-path', store, 'restore', '--overwrite')).toEqual({
+      status: 0,
+      stdout: `Backup restored: ${id}\n`,
+      stderr: expect.stringContaining(`Warning: Files in ${disk} were left alone: 1 of them`),
+    });
+    const second = await open();
+    expect(second.listMemories().chunks.map(({ content }) => content)).toEqual(['archived memory']);
+    expect(second.deleteMemories({}).changed).toBe(1);
+    await second.shutdown();
+    rmSync(path.join(store, 'backups'), { recursive: true });
+    const copies = [store, disk]
+      .flatMap((dir) => readdirSync(dir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile() && readFileSync(path.join(entry.parentPath, entry.name), 'utf8').includes('archived memory'));
+    expect(copies).toEqual([]);
   });
 });

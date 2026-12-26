@@ -6,6 +6,7 @@
  */
 
 import { OpenAI } from 'openai';
+import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import type { JsonWebKey } from 'crypto';
@@ -44,6 +45,7 @@ import { ChatCompletionClient, SummarizationEngine, SummarizationEngineOptions }
 import * as backups from './utils/BackupManager.js';
 import * as portability from './utils/DataPortability.js';
 import * as indexes from './utils/IndexManager.js';
+import { isInside, pathExists } from './utils/FileUtils.js';
 import { integrityVerifier, VerificationResult } from './utils/IntegrityVerifier.js';
 import { isTombstone } from './utils/MemorySafety.js';
 
@@ -226,6 +228,11 @@ export class InfiniteContext {
   private readonly storageProviders: StorageProvider[];
   private memoryManager: MemoryManager;
   private promptCategorizer?: PromptCategorizer;
+  /** Prompts being stored, and the buckets created for them and named after one. */
+  private storing = 0;
+  private readonly unfilled = new Set<Bucket>();
+  /** The Google Drive provider that `initialize` added. */
+  private drive?: GoogleDriveProvider;
   /** Set once initialized: how to open the store again. */
   private initializedWith?: InitializeOptions;
 
@@ -269,11 +276,20 @@ export class InfiniteContext {
     }
 
     const credentials = options.googleDriveCredentials ?? this.options.googleDriveCredentials;
+    // Still there if the store was opened before and could not be reopened.
+    const previous = this.drive;
     let drive: GoogleDriveProvider | undefined;
-    if (options.addGoogleDrive ?? credentials !== undefined) {
-      if (!credentials) throw new Error('addGoogleDrive requires googleDriveCredentials');
-      drive = new GoogleDriveProvider(credentials);
-      if (!this.memoryManager.addStorageProvider(drive)) {
+    if (options.addGoogleDrive ?? (previous ?? credentials) !== undefined) {
+      if (previous && !options.googleDriveCredentials) {
+        drive = previous;
+      } else {
+        if (!credentials) throw new Error('addGoogleDrive requires googleDriveCredentials');
+        drive = new GoogleDriveProvider(credentials);
+      }
+    }
+    if (drive !== previous) {
+      if (previous) this.memoryManager.removeStorageProvider(previous.getId());
+      if (drive && !this.memoryManager.addStorageProvider(drive)) {
         throw new Error(`More than one storage provider has the ID ${drive.getId()}`);
       }
     }
@@ -281,10 +297,17 @@ export class InfiniteContext {
     try {
       await this.open(options);
     } catch (error) {
-      if (drive) this.memoryManager.removeStorageProvider(drive.getId());
+      if (drive !== previous) {
+        if (drive) this.memoryManager.removeStorageProvider(drive.getId());
+        if (previous) this.memoryManager.addStorageProvider(previous);
+      }
       throw error;
     }
-    if (drive) this.storageProviders.push(drive);
+    if (drive !== previous) {
+      if (previous) this.storageProviders.splice(this.storageProviders.indexOf(previous), 1);
+      if (drive) this.storageProviders.push(drive);
+      this.drive = drive;
+    }
     this.initializedWith = options;
   }
 
@@ -392,7 +415,7 @@ export class InfiniteContext {
         ?? (matched ?? (chosen.category ? this.findNamedBucket(chosen.category) : undefined))?.getDomain(),
       // A name inferred from another memory must not be copied into this one.
       category: chosen.category ?? (matched?.hasDerivedName() ? undefined : matched?.getName()),
-      memoryTrace: metadata.memoryTrace ?? metadata.trace ?? options.traceId ?? metadata.traceId,
+      memoryTrace: [metadata.memoryTrace, metadata.trace, options.traceId, metadata.traceId].find(isGiven),
     };
     const extracted = await this.memoryExtractor.extractMemory({
       prompt,
@@ -414,6 +437,8 @@ export class InfiniteContext {
       userProfileAttributes: this.allowedAttributes(extracted.userProfileAttributes),
     };
     const { domain, category, memoryTrace } = memory;
+    const nameIsDerived = category !== hints.category;
+    const traceIsDerived = typeof hints.memoryTrace !== 'string' || (!followsHints && memoryTrace !== hints.memoryTrace);
 
     const chunk = await this.createChunk(memory.episodeText, {
       source: 'prompt-output-memory-extraction',
@@ -430,6 +455,7 @@ export class InfiniteContext {
         confidence: categorization.confidence,
         strategy: categorization.strategy,
         automatic: !overrideBucket,
+        inferred: [...(nameIsDerived ? ['category'] : []), ...(traceIsDerived ? ['trace'] : [])],
       },
     }, options);
     const profile = options.extractProfile ? this.extractProfile(prompt, chunk, options.userId) : null;
@@ -437,14 +463,21 @@ export class InfiniteContext {
     // The match may have been erased or removed while models were running.
     const isMatch = matched !== undefined && this.usableMatch(categorization, { domain }) === matched
       && (category === matched.getName() || (followsHints && hints.category === undefined));
-    const nameIsDerived = category !== hints.category;
     const existing = isMatch ? matched : this.findCategoryBucket(domain, category);
     const categoryBucket = existing ?? this.createCategoryBucket(domain, category, nameIsDerived);
-    const traceIsDerived = typeof hints.memoryTrace !== 'string';
-    const bucket = findSubBucket(categoryBucket, memoryTrace, domain) ?? categoryBucket.addSubBucket({
+    const trace = findSubBucket(categoryBucket, memoryTrace, domain, true);
+    const bucket = trace ?? categoryBucket.addSubBucket({
       name: memoryTrace, domain, description: `Memory trace: ${memoryTrace}`, isTrace: true, nameIsDerived: traceIsDerived,
     });
-    await this.persist(bucket, chunk, profile, options.preferredTier);
+    if (!existing && categoryBucket.hasDerivedName()) this.unfilled.add(categoryBucket);
+    if (!trace && bucket.hasDerivedName()) this.unfilled.add(bucket);
+
+    this.storing++;
+    try {
+      await this.persist(bucket, chunk, profile, options.preferredTier);
+    } finally {
+      if (--this.storing === 0) this.removeUnfilled();
+    }
 
     if (overrideBucket) {
       const target = categoryKey(overrideBucket.name, overrideBucket.domain);
@@ -511,6 +544,19 @@ export class InfiniteContext {
     return Object.fromEntries(Object.entries(attributes).filter(([key]) => !disabled.has(key)));
   }
 
+  /** Buckets named after a prompt that could not be stored must not keep its words. */
+  private removeUnfilled(): void {
+    const buckets = Array.from(this.unfilled);
+    this.unfilled.clear();
+    for (const bucket of buckets) {
+      try {
+        if (bucket.getChunkCount(true, true) === 0) this.memoryManager.removeBucket(bucket.getId());
+      } catch {
+        // The store was closed meanwhile; the failed store is the error to report.
+      }
+    }
+  }
+
   /** All buckets, those nearer to a root first. */
   private allBuckets(): Bucket[] {
     const buckets = Array.from(this.memoryManager.getBuckets().values());
@@ -518,9 +564,9 @@ export class InfiniteContext {
     return buckets;
   }
 
-  /** The bucket callers mean by a name, in one domain or any. Inferred names are never meant. */
+  /** The bucket callers mean by a name, in one domain or any. Inferred names and traces are never meant. */
   private findNamedBucket(name: string, domain?: string): Bucket | undefined {
-    return this.allBuckets().find(bucket => bucket.getName() === name && !bucket.hasDerivedName()
+    return this.allBuckets().find(bucket => bucket.getName() === name && !bucket.hasDerivedName() && !bucket.isTrace()
       && (domain === undefined || bucket.getDomain() === domain));
   }
 
@@ -535,7 +581,7 @@ export class InfiniteContext {
     const named = this.findNamedBucket(category, domain);
     // A category called like its domain is not the domain.
     if (named && named !== domainBucket) return named;
-    return (domainBucket && findSubBucket(domainBucket, category, domain)) ?? named;
+    return (domainBucket && findSubBucket(domainBucket, category, domain, false)) ?? named;
   }
 
   private createCategoryBucket(domain: string, category: string, nameIsDerived: boolean): Bucket {
@@ -808,10 +854,19 @@ export class InfiniteContext {
     const recovery = { ...options, targetPath, backupPath: options.backupPath ?? this.defaultBackupPath() };
     if (targetPath !== path.resolve(this.basePath)) return backups.recoverFromBackup(recovery);
 
+    await this.assertReadsFrom({ ...options.localStoragePaths, ...(options.localStoragePath ? { local: options.localStoragePath } : {}) });
     const { local, ...others } = this.localStoragePaths();
     recovery.localStoragePath ??= local;
     recovery.localStoragePaths = { ...others, ...recovery.localStoragePaths };
     if (!this.initializedWith) return backups.recoverFromBackup(recovery);
+
+    // Reopening would fail on it, after the store was replaced.
+    for (const [id, dir] of Object.entries(this.localStoragePaths())) {
+      const isNeeded = id === 'local' ? !isInside(targetPath, dir) : this.storageProviders.some(provider => provider.getId() === id);
+      if (isNeeded && !(await pathExists(dir))) {
+        throw new Error(`The folder ${dir} of storage provider "${id}" is missing. Make it available again, or create an empty one, before recovering.`);
+      }
+    }
 
     const privacy = this.getProfilePrivacy();
     await this.memoryManager.shutdown().catch(error => {
@@ -825,8 +880,28 @@ export class InfiniteContext {
       await this.reopen(privacy).catch(() => { /* The failed recovery is the error to report. */ });
       throw error;
     }
-    await this.reopen();
+    await this.reopen().catch(error => {
+      throw new Error(
+        `The backup was recovered, but the store could not be opened: ${error instanceof Error ? error.message : error}`,
+        { cause: error }
+      );
+    });
     return true;
+  }
+
+  /** Refuse to recover into folders where this instance would not find the memories. */
+  private async assertReadsFrom(folders: Record<string, string>): Promise<void> {
+    const real = (dir: string) => fs.realpath(dir).catch(() => path.resolve(dir));
+    const standard = path.join(this.basePath, 'storage');
+    for (const [id, dir] of Object.entries(folders)) {
+      let used: string | undefined;
+      if (this.storageProviders.some(provider => provider.getId() === id)) used = this.localStoragePaths()[id];
+      // Without a configured provider, an existing standard folder wins over one outside the store.
+      else if (id === 'local' && !isInside(this.basePath, dir) && await pathExists(standard)) used = standard;
+      if (used && await real(used) !== await real(dir)) {
+        throw new Error(`This instance reads the memories of storage provider "${id}" from ${used}. To recover them into ${dir}, configure the provider with that folder first.`);
+      }
+    }
   }
 
   /** Where the local providers of this instance keep their blobs, by provider ID. */
@@ -925,9 +1000,13 @@ export class InfiniteContext {
   }
 }
 
-function findSubBucket(parent: Bucket, name: string, domain: string): Bucket | undefined {
+function findSubBucket(parent: Bucket, name: string, domain: string, isTrace: boolean): Bucket | undefined {
   return Array.from(parent.getSubBuckets().values())
-    .find(bucket => bucket.getName() === name && bucket.getDomain() === domain);
+    .find(bucket => bucket.getName() === name && bucket.getDomain() === domain && bucket.isTrace() === isTrace);
+}
+
+function isGiven(value: unknown): boolean {
+  return typeof value === 'string' ? value.trim() !== '' : value !== undefined && value !== null;
 }
 
 function createOpenAIEmbedding(openai: OpenAI, model: string = 'text-embedding-3-small'): EmbeddingFunction {

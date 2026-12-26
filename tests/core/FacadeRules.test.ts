@@ -1,9 +1,10 @@
 import path from 'path';
 import { promises as fs } from 'fs';
-import { InfiniteContext, InfiniteContextOptions, RetentionPolicy, StorageTier } from '../../src/index.js';
+import { InfiniteContext, InfiniteContextOptions, InitializeOptions, RetentionPolicy, StorageTier } from '../../src/index.js';
 import { Bucket } from '../../src/core/Bucket.js';
+import { GoogleDriveProvider } from '../../src/providers/GoogleDriveProvider.js';
 import { LocalStorageProvider } from '../../src/providers/LocalStorageProvider.js';
-import { embedWords, FakeProvider, filesContaining, withTempDir } from './helpers.js';
+import { embedWords, FakeProvider, filesContaining, remember, withTempDir } from './helpers.js';
 
 const { CLOUD } = StorageTier;
 
@@ -98,6 +99,43 @@ describe('filing prompts', () => {
     },
   }));
 
+  it.each<[string, { isTrace?: boolean; description?: string }]>([
+    ['a trace', { isTrace: true }],
+    ['a trace of an earlier version', { description: 'Memory trace: launch' }],
+  ])('does not take %s for the bucket a caller names', (_case, marker) => withContext(async context => {
+    const manager = context.getMemoryManager();
+    const meetings = manager.createBucket({ name: 'work', domain: 'work' }).addSubBucket({ name: 'meetings', domain: 'work' });
+    const trace = meetings.addSubBucket({ name: 'launch', domain: 'work', ...marker });
+    await remember(manager, 'beta', {}, { bucket: trace });
+    await context.updateCategorizer();
+
+    const byCategory = await context.storePromptAndOutput('alpha', 'alpha', { metadata: { category: 'launch' }, traceId: 't1' });
+    expect(filedUnder(context, byCategory)).toEqual(['t1', 'launch', 'general']);
+    const byName = await context.storeContent('alpha', { bucketName: 'launch', bucketDomain: 'work' });
+    expect(filedUnder(context, byName)).toEqual(['launch']);
+    const overrideBucket = { name: 'launch', domain: 'work' };
+    const byOverride = await context.storePromptAndOutput('alpha', 'alpha', { overrideBucket, traceId: 't2' });
+    expect(filedUnder(context, byOverride)).toEqual(['t2', 'launch']);
+
+    expect(context.deleteMemories({ bucket: 'meetings' }).matched).toBe(1);
+    expect(context.listMemories().chunks).toHaveLength(3);
+  }));
+
+  it.each<[string, (context: InfiniteContext, category: Bucket, trace: Bucket) => unknown]>([
+    ['moved', (context, _category, trace) =>
+      context.getMemoryManager().createBucket({ name: 'archive', domain: 'work' }).addExistingSubBucket(trace)],
+    ['removed', (_context, category, trace) => category.removeSubBucket(trace.getId())],
+  ])('keeps the name a caller gave when a trace of the same name is %s', (_case, takeOut) => withContext(async context => {
+    const note = await context.storeContent('beta', { bucketName: 'launch', bucketDomain: 'work' });
+    const metadata = { domain: 'work', category: 'launch' };
+    const id = await context.storePromptAndOutput('alpha', 'alpha', { metadata, traceId: 'launch' });
+    expect(filedUnder(context, id)).toEqual(['launch', 'launch']);
+    takeOut(context, findChunk(context, note).bucket, findChunk(context, id).bucket);
+    expect(filedUnder(context, note)).toEqual(['launch']);
+    context.deleteMemories({ bucket: 'launch' });
+    expect(context.listMemories().chunks).toEqual([]);
+  }));
+
   it('does not combine half of the caller\'s choice with half of a match', () => withContext(async context => {
     await context.storeContent('beta', recipes);
     await context.storeContent('alpha alpha', { bucketName: 'Taxes', bucketDomain: 'finance' });
@@ -158,6 +196,91 @@ describe('words of an erased prompt', () => {
     await (await open(dir, { storageProviders: [cloud] })).shutdown();
     expect(cloud.contents()).not.toContain(secret);
     expect(await filesContaining(dir, secret)).toEqual([]);
+  }));
+
+  it.each<[string, string, InfiniteContextOptions]>([
+    ['the trace ID was blank', ' ', {}],
+    ['an extractor ignored the trace ID', 'chat-1', {
+      memoryExtractor: {
+        extractMemory: async ({ prompt }) => ({
+          domain: 'general', category: 'chats', memoryTrace: prompt, episodeText: prompt,
+          timestamp: new Date().toISOString(), userProfileAttributes: {}, confidence: 1,
+        }),
+      },
+    }],
+  ])('are gone from the trace name when the provider was absent and %s', (_case, traceId, options) => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    const first = await open(dir, { ...options, storageProviders: [cloud] });
+    await first.storePromptAndOutput(`alpha beta gamma. ${secret}`, 'alpha', { userId: 'u1', traceId, preferredTier: CLOUD });
+    await first.shutdown();
+
+    const second = await open(dir);
+    expect(second.deleteMemories({ userId: 'u1' }).changed).toBe(1);
+    await expect(second.shutdown()).rejects.toThrow(/pending/);
+    await (await open(dir, { storageProviders: [cloud] })).shutdown();
+    expect(cloud.contents()).not.toContain(secret);
+    expect(await filesContaining(dir, secret)).toEqual([]);
+  }));
+
+  it('leave no bucket name behind when the prompt could not be stored', () => withContext(async (context, dir) => {
+    jest.spyOn(LocalStorageProvider.prototype, 'store').mockRejectedValue(new Error('disk full'));
+    await expect(context.storePromptAndOutput(`${secret} alpha`, 'alpha')).rejects.toThrow(/disk full/);
+    await context.flush();
+    expect(await filesContaining(dir, secret)).toEqual([]);
+  }));
+
+  it('leave no bucket name behind when the store was closed before the prompt could be stored', () => withTempDir(async dir => {
+    const first = await open(dir);
+    let fail = () => {};
+    const reached = new Promise<void>(resolve => {
+      jest.spyOn(LocalStorageProvider.prototype, 'store').mockImplementation(() => new Promise((_resolve, reject) => {
+        fail = () => reject(new Error('disk full'));
+        resolve();
+      }));
+    });
+    const storing = expect(first.storePromptAndOutput(`${secret} alpha`, 'alpha')).rejects.toThrow(/disk full/);
+    await reached;
+    const closing = first.shutdown();
+    fail();
+    await Promise.all([storing, closing]);
+
+    await (await open(dir)).shutdown();
+    expect(await filesContaining(dir, secret)).toEqual([]);
+  }));
+
+  it('leave no trace name beside a prompt that was stored at the same time', () => withContext(async (context, dir) => {
+    const { store } = LocalStorageProvider.prototype;
+    jest.spyOn(LocalStorageProvider.prototype, 'store').mockImplementation(function (this: LocalStorageProvider, data, metadata) {
+      return data.toString().includes(secret) ? Promise.reject(new Error('disk full')) : store.call(this, data, metadata);
+    });
+    const [failed, stored] = await Promise.allSettled([secret, 'delta'].map(word =>
+      context.storePromptAndOutput(`alpha beta gamma. ${word}`, 'alpha')));
+    expect([failed.status, stored.status]).toEqual(['rejected', 'fulfilled']);
+    await context.flush();
+    expect(await filesContaining(dir, secret)).toEqual([]);
+    expect(filedUnder(context, (stored as PromiseFulfilledResult<string>).value))
+      .toEqual(['alpha-beta-gamma-delta', 'alpha-beta-gamma', 'general']);
+  }));
+
+  it('are not passed on to others after a move to a new store', () => withTempDir(async dir => {
+    const outputPath = path.join(dir, 'out.jsonl');
+    const old = await open(path.join(dir, 'old'));
+    await old.storePromptAndOutput(`${secret} alpha`, 'alpha', { userId: 'u1' });
+    await old.exportChunks(old.exportMemories().chunks, { outputPath });
+    await old.shutdown();
+
+    const base = path.join(dir, 'new');
+    const context = await open(base);
+    expect((await context.importChunks({ inputPath: outputPath })).succeeded).toBe(1);
+    await context.updateCategorizer();
+    const id = await context.storePromptAndOutput('alpha question', 'alpha', { userId: 'u2' });
+    expect(filedUnder(context, id)[1]).toBe(`${secret}-alpha`);
+    expect(JSON.stringify(findChunk(context, id).chunk.metadata.tags)).not.toContain(secret);
+    context.deleteMemories({ userId: 'u1' });
+    await context.flush();
+    expect(await filesContaining(base, secret)).toEqual([]);
+    expect(context.listMemories().chunks).toHaveLength(1);
+    await context.shutdown();
   }));
 
   it('are not taken up again by a prompt that is being stored during the erasure', () => withTempDir(async dir => {
@@ -265,6 +388,15 @@ describe('profiles', () => {
     manager.upsertProfileMemory({ userId: 'u1', domain: 'home', key: 'city', value: 'Tromsø', tags: [] });
     expect(context.listMemories().profileMemories.map(({ value }) => value)).toEqual(['Bergen', 'Tromsø']);
   }));
+
+  it('keep a new value given to a fact that has expired', () => withContext(async context => {
+    const given = { userId: 'u1', domain: 'home', key: 'city', tags: [] };
+    const { id } = context.upsertProfileMemory({ ...given, value: 'Oslo', expiresAt: '2001-01-01T00:00:00.000Z' });
+    expect(context.listMemories().profileMemories).toEqual([]);
+    context.upsertProfileMemory({ ...given, id, value: 'Bergen' });
+    expect(context.purgeExpired().matched).toBe(0);
+    expect(context.listMemories().profileMemories.map(({ value }) => value)).toEqual(['Bergen']);
+  }));
 });
 
 describe('query filters', () => {
@@ -342,6 +474,33 @@ describe('opening and closing', () => {
 });
 
 describe('recovering a backup', () => {
+  const googleDriveCredentials = {
+    clientId: 'fake-client', clientSecret: 'fake-secret', redirectUri: 'http://localhost', refreshToken: 'fake-token',
+  };
+
+  it.each<[string, InitializeOptions, boolean]>([
+    ['as before', {}, true],
+    ['with new credentials', { googleDriveCredentials: { ...googleDriveCredentials, refreshToken: 'other-token' } }, true],
+    ['without Google Drive', { addGoogleDrive: false }, false],
+  ])('can be followed by initialize() %s when Google Drive was unreachable', (_case, options, usesDrive) => withTempDir(async dir => {
+    let reachable = true;
+    const drive = GoogleDriveProvider.prototype;
+    jest.spyOn(drive, 'connect').mockImplementation(async () => reachable);
+    jest.spyOn(drive, 'isConnected').mockImplementation(async () => reachable);
+    const context = await open(dir, { googleDriveCredentials });
+    await context.storeContent('alpha');
+    await context.createBackup();
+    reachable = false;
+    await expect(context.recoverFromBackup({ overwriteExisting: true })).rejects.toThrow(/could not be connected/);
+    await expect(context.initialize()).rejects.toThrow(/could not be connected/);
+
+    reachable = usesDrive;
+    await context.initialize(options);
+    expect(context.getMemoryManager().getStorageProvider('gdrive') !== undefined).toBe(usesDrive);
+    expect(context.listMemories().chunks).toHaveLength(1);
+    await context.shutdown();
+  }));
+
   it('leaves the privacy settings of the application in force', () => withTempDir(async dir => {
     const first = await open(dir);
     await first.createBackup();

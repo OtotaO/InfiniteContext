@@ -44,7 +44,7 @@ const SCOPE_BOUNDARIES = words(
   'for in on from at with by during after before under over near to into within since until please ' +
   'without excluding except minus sans not no');
 const COORDINATORS = words('or nor');
-const LEADING_FILLER = words('any a an the my some about for me of having using');
+const LEADING_FILLER = words('any a an the my some about for me near of having using');
 const AUXILIARIES = words(
   'is are was were am be been being do does did have has had can could will would shall should may might must ' +
   "it's that's there's he's she's what's i'm we're they're you're");

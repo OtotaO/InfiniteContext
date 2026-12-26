@@ -64,6 +64,8 @@ export class ProfileStore {
     const fact: ProfileMemory = {
       ...defaultRetentionFields(),
       ...previous,
+      // A new value must not be stored as already expired.
+      ...(previous && isExpired(previous) ? { expiresAt: undefined } : {}),
       ...given,
       id: given.id || randomUUID(),
       tags: given.tags ?? previous?.tags ?? [],
@@ -82,6 +84,10 @@ export class ProfileStore {
     if (!this.privacy.enabled) return undefined;
     const allowed = this.applyPrivacy(profile);
     if (fieldsOf(allowed).length === 0) return undefined;
+    const existing = this.profiles.get(allowed.id);
+    if (existing && isTombstone(existing) && !isTombstone(allowed)) {
+      throw new Error(`Profile ${allowed.id} has been erased and cannot be stored again`);
+    }
     this.profiles.set(allowed.id, allowed);
     return clonePlain(allowed);
   }
@@ -105,13 +111,17 @@ export class ProfileStore {
     return clonePlain(this.privacy);
   }
 
-  /** Restore persisted state. Settings and records already given to this instance win. */
+  /** Restore persisted state. Settings and records already given to this instance win, except over an erased profile or a fact on legal hold. */
   public restore(facts: ProfileMemory[], profiles: UserProfileMemory[], privacy?: UserProfilePrivacySettings): void {
     for (const fact of facts) {
-      if (!this.facts.has(fact.id)) this.facts.set(fact.id, fact);
+      const isHeld = isOnLegalHold(fact) && !isTombstone(fact);
+      if (this.facts.has(fact.id) && isHeld) {
+        console.warn(`Profile fact ${fact.id} is on legal hold: what was given for it before the store was opened is dropped`);
+      }
+      if (!this.facts.has(fact.id) || isHeld) this.facts.set(fact.id, fact);
     }
     for (const profile of profiles) {
-      if (!this.profiles.has(profile.id)) this.profiles.set(profile.id, profile);
+      if (!this.profiles.has(profile.id) || isTombstone(profile)) this.profiles.set(profile.id, profile);
     }
     if (privacy && !this.privacyWasSet) {
       this.privacy = { ...this.privacy, ...definedProps(privacy) };

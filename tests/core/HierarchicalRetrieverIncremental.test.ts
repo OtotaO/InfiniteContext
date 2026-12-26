@@ -95,6 +95,22 @@ describe('HierarchicalRetriever incremental addChunk', () => {
     expect(hit.chunk.id).toBe('c10');
   });
 
+  itWithHnsw('erases many copies of one memory about as fast as it added them', async () => {
+    const copies = Array.from({ length: 20_000 }, (_, i) => ({ ...makeChunk(0), id: `copy${i}` }));
+    const retriever = new HierarchicalRetriever(Array.from({ length: n }, (_, i) => makeChunk(i)), { annThreshold: 4 });
+    await retriever.ready();
+    expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
+
+    const start = performance.now();
+    copies.forEach(copy => retriever.addChunk(copy));
+    const added = performance.now();
+    copies.forEach(({ id }) => retriever.removeChunk(id));
+    const removed = performance.now();
+    // Removing takes a fraction of the time, unless each removal goes through all other copies.
+    expect(removed - added).toBeLessThan(5 * (added - start));
+    expect(ids(retriever.flatSearch(makeChunk(0).embedding, 100).results)).toHaveLength(n);
+  }, 60_000);
+
   describe('when a graph becomes mostly holes', () => {
     // Every version has an embedding of its own, unlike those of makeChunk.
     const version = (i: number, n: number): Chunk => ({

@@ -1,9 +1,9 @@
 import { randomUUID } from 'crypto';
-import { Vector, Chunk, SearchResult, BucketConfig, MemoryFeedback, HierarchyLevel } from './types.js';
+import { Vector, Chunk, Metadata, SearchResult, BucketConfig, MemoryFeedback, HierarchyLevel } from './types.js';
 import { VectorStore } from './VectorStore.js';
 import { cloneChunk } from './ChunkUtils.js';
 import { recordAccess } from './MemoryLifecycle.js';
-import { isOnLegalHold, isRetrievable, isTombstone } from '../utils/MemorySafety.js';
+import { isOnLegalHold, isRetrievable, isTombstone, REDACTED_TEXT, withoutErasedContent } from '../utils/MemorySafety.js';
 
 /**
  * Describes how a bucket changed, so listeners can react precisely.
@@ -16,7 +16,8 @@ export type BucketChangeEvent =
   /** Chunks or buckets are about to be added: a listener refuses by throwing. */
   | { type: 'check'; chunks: Chunk[]; buckets: Bucket[] }
   | { type: 'add'; chunks: Chunk[] }
-  | { type: 'update'; chunk: Chunk }
+  /** `previous` is the metadata of a chunk that a caller replaced. */
+  | { type: 'update'; chunk: Chunk; previous?: Metadata }
   | {
       type: 'remove';
       chunks: Chunk[];
@@ -27,7 +28,7 @@ export type BucketChangeEvent =
     }
   | { type: 'feedback'; chunk: Chunk }
   /** The bucket tree changed; `added` lists new buckets, which may hold chunks already. */
-  | { type: 'structure'; added: Bucket[] };
+  | { type: 'structure'; added: Bucket[]; /** The bucket they were taken from. */ from?: Bucket };
 
 export type BucketChangeListener = (event: BucketChangeEvent) => void;
 
@@ -113,9 +114,12 @@ export class Bucket {
     return this.nameIsDerived;
   }
 
-  /** Whether the bucket holds the episodes of one memory trace. */
+  /**
+   * Whether the bucket holds the episodes of one memory trace. Stores written before
+   * traces were marked tell them by the description they were created with.
+   */
   public isTrace(): boolean {
-    return this.trace;
+    return this.trace || this.description === `Memory trace: ${this.name}`;
   }
 
   /**
@@ -149,23 +153,25 @@ export class Bucket {
   /**
    * Add multiple chunks to the bucket. If any embedding is invalid, none is added.
    *
-   * @param chunks - The chunks to add
+   * @param given - The chunks to add
    * @returns The chunks' positions in the vector store
    */
-  public addChunks(chunks: Chunk[]): number[] {
-    chunks.forEach(chunk => assertReplaceable(this.vectorStore.liveChunk(chunk.id), chunk));
+  public addChunks(given: Chunk[]): number[] {
+    given.forEach(chunk => assertReplaceable(this.vectorStore.liveChunk(chunk.id), chunk));
+    const chunks = given.map(withoutErasedContent);
     this.onChange?.({ type: 'check', chunks, buckets: [] });
-    const replaced = new Set(chunks.filter(chunk => this.vectorStore.liveChunk(chunk.id)).map(chunk => chunk.id));
+    const replaced = new Map(chunks.map(({ id }) => [id, this.vectorStore.liveChunk(id)?.metadata]));
     chunks.forEach(chunk => this.stamp(chunk));
     const positions = this.vectorStore.addChunks(chunks);
     const stored = Array.from(new Set(chunks.map(chunk => chunk.id)), id => this.vectorStore.liveChunk(id)!);
 
-    const added = stored.filter(chunk => !replaced.has(chunk.id));
+    const added = stored.filter(chunk => !replaced.get(chunk.id));
     if (added.length > 0) {
       this.onChange?.({ type: 'add', chunks: added });
     }
     for (const chunk of stored) {
-      if (replaced.has(chunk.id)) this.onChange?.({ type: 'update', chunk });
+      const previous = replaced.get(chunk.id);
+      if (previous) this.onChange?.({ type: 'update', chunk, previous });
     }
     return positions;
   }
@@ -176,7 +182,7 @@ export class Bucket {
    */
   public prepareChunk(chunk: Chunk): Chunk {
     this.vectorStore.assertAccepts(chunk);
-    const prepared = cloneChunk(chunk);
+    const prepared = cloneChunk(withoutErasedContent(chunk));
     this.stamp(prepared);
     return prepared;
   }
@@ -268,14 +274,18 @@ export class Bucket {
     }
     const known = this.id === bucket.id ? this : this.subBuckets.get(bucket.id);
     if (known && known !== bucket) throw new Error(`A bucket with ID ${bucket.id} already exists`);
-    this.onChange?.({ type: 'check', chunks: [], buckets: bucket.selfAndDescendants() });
+    if (bucket.onChange && bucket.onChange !== this.onChange) {
+      throw new Error(`Bucket ${bucket.id} belongs to a memory store and cannot be moved out of it`);
+    }
+    this.onChange?.({ type: 'check', chunks: bucket.liveChunks(), buckets: bucket.selfAndDescendants() });
 
-    if (bucket.parent !== this) bucket.parent?.subBuckets.delete(bucket.id);
+    const from = bucket.parent === this ? undefined : bucket.parent;
+    from?.subBuckets.delete(bucket.id);
     bucket.parent = this;
     bucket.parentId = this.id;
     bucket.setChangeListener(this.onChange);
     this.subBuckets.set(bucket.getId(), bucket);
-    this.onChange?.({ type: 'structure', added: bucket.selfAndDescendants() });
+    this.onChange?.({ type: 'structure', added: bucket.selfAndDescendants(), from });
   }
 
   /** @internal Set the change listener for this bucket and all its descendants. */
@@ -370,17 +380,17 @@ export class Bucket {
   public updateChunk(chunk: Chunk, recursive: boolean = true): boolean {
     const stored = this.findOwner(chunk.id, recursive)?.vectorStore.liveChunk(chunk.id);
     assertReplaceable(stored, chunk);
-    return this.replaceChunk(chunk, recursive);
+    return this.replaceChunk(chunk, recursive, stored?.metadata);
   }
 
   /** @internal Like updateChunk, for callers that have applied the rules for erasures and holds themselves. */
-  public replaceChunk(chunk: Chunk, recursive: boolean = true): boolean {
+  public replaceChunk(chunk: Chunk, recursive: boolean = true, previous?: Metadata): boolean {
     const owner = this.findOwner(chunk.id, recursive);
     if (!owner) {
       return false;
     }
     owner.vectorStore.updateChunk(owner.prepareChunk(chunk));
-    owner.onChange?.({ type: 'update', chunk: owner.vectorStore.liveChunk(chunk.id)! });
+    owner.onChange?.({ type: 'update', chunk: owner.vectorStore.liveChunk(chunk.id)!, previous });
     return true;
   }
 
@@ -464,7 +474,7 @@ Recent content includes: ${summaries.join(' ')}`;
 export function assertReplaceable(stored: Chunk | undefined, next: Chunk): void {
   if (!stored) return;
   if (isTombstone(stored)) {
-    if (!isTombstone(next)) throw new Error(`Chunk ${next.id} has been erased and cannot be stored again`);
+    if (!isTombstone(next) || (next.content !== stored.content && next.content !== REDACTED_TEXT)) throw new Error(`Chunk ${next.id} has been erased and cannot be stored again`);
   } else if (isOnLegalHold(stored) && stored.content !== next.content) {
     throw new Error(`Chunk ${next.id} is on legal hold and its content cannot be replaced`);
   }

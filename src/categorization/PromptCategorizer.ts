@@ -264,8 +264,8 @@ export class PromptCategorizer {
    */
   private categoriesFromRoot(root: Bucket): CategoryMetadata[] {
     const children = Array.from(root.getSubBuckets().values());
-    const traces = children.filter(isTraceBucket);
-    const subBuckets = children.filter(bucket => !isTraceBucket(bucket));
+    const traces = children.filter(bucket => bucket.isTrace());
+    const subBuckets = children.filter(bucket => !bucket.isTrace());
     const direct = [root, ...traces].flatMap(bucket => this.usableChunks(bucket, bucket !== root));
     const categories = direct.length > 0 || subBuckets.length === 0 ? [this.toCategory(root, direct)] : [];
 
@@ -300,11 +300,6 @@ export class PromptCategorizer {
       confidence: { ...this.thresholds },
     };
   }
-}
-
-/** Stores written before traces were marked tell them by the description they were created with. */
-function isTraceBucket(bucket: Bucket): boolean {
-  return bucket.isTrace() || bucket.getDescription() === `Memory trace: ${bucket.getName()}`;
 }
 
 /** The user's words in a chunk, without the labels of the stored episode template. */

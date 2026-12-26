@@ -87,10 +87,17 @@ export function assertValidExpiry(expiresAt: unknown): void {
 }
 
 /**
- * Guard for irreversible operations: a filter that is present but empty (for
- * example an unset `userId`) must never widen the operation to everything.
+ * Guard for operations that cannot be undone: a query that is missing, or a filter that is
+ * present but empty (for example an unset `userId`) or misspelled, must never widen the
+ * operation to everything.
  */
 export function assertExplicitQuery(query: MemoryQuery): void {
+  if (typeof query !== 'object' || query === null || Array.isArray(query)) {
+    throw new Error('A query is required; pass {} to match everything');
+  }
+  const known: readonly string[] = [...QUERY_FILTER_KEYS, 'tags', 'includeExpired', 'includeDeleted'];
+  const unknown = Object.keys(query).find(key => !known.includes(key));
+  if (unknown !== undefined) throw new Error(`Unknown query filter "${unknown}"`);
   for (const key of QUERY_FILTER_KEYS) {
     if (key in query && (typeof query[key] !== 'string' || query[key] === '')) {
       throw new Error(`Query filter "${key}" is empty; omit it to leave it unconstrained`);
@@ -156,6 +163,21 @@ export function tombstoneMetadata(metadata: Metadata): Metadata {
   return kept as Metadata;
 }
 
+/**
+ * What is recorded of a chunk outside its content. Unlike a tombstone it has all
+ * tags while the chunk exists, and names those that have to go with the content.
+ */
+export function scopingMetadata(metadata: Metadata): Metadata {
+  const kept = tombstoneMetadata(metadata);
+  if (isTombstone({ metadata } as Chunk)) return kept;
+  const { category, memoryTrace } = inferredLabels(metadata);
+  if (Array.isArray(metadata.tags) && metadata.tags.length > (kept.tags?.length ?? 0)) {
+    kept.tags = [...metadata.tags];
+    kept.extractedMemory = { category, memoryTrace };
+  }
+  return kept;
+}
+
 function eraseChunk(chunk: Chunk, lifecycle: Partial<Metadata>): Chunk {
   return {
     id: chunk.id,
@@ -178,6 +200,12 @@ export function redactChunk(chunk: Chunk, reason?: string): Chunk {
     redactedAt: new Date().toISOString(),
     deletionReason: reason || chunk.metadata.deletionReason,
   });
+}
+
+/** A chunk that is marked as erased must not bring any content along. */
+export function withoutErasedContent(chunk: Chunk): Chunk {
+  const isClean = chunk.content === REDACTED_TEXT && chunk.summaries.length === 0 && chunk.embedding.length === 0;
+  return isTombstone(chunk) && !isClean ? eraseChunk(chunk, {}) : chunk;
 }
 
 export function deleteChunkMarker(chunk: Chunk, reason?: string): Chunk {

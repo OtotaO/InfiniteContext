@@ -3,7 +3,9 @@ import os from 'os';
 import path from 'path';
 import { PassThrough } from 'stream';
 import { spawnSync } from 'child_process';
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import {
+  appendFileSync, existsSync, mkdtempSync, promises, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'fs';
 import { InfiniteContext } from '../../src/index.js';
 import { lockDirectory } from '../../src/cli/lock.js';
 import {
@@ -570,7 +572,10 @@ describe('signals', () => {
 describe('with a real store', () => {
   let directory: string;
   beforeEach(() => { directory = mkdtempSync(path.join(os.tmpdir(), 'ic-cli-')); });
-  afterEach(() => rmSync(directory, { recursive: true, force: true }));
+  afterEach(() => {
+    jest.restoreAllMocks();
+    rmSync(directory, { recursive: true, force: true });
+  });
 
   /** Runs one command the way a separate process would. */
   async function command(...args: string[]) {
@@ -623,6 +628,49 @@ describe('with a real store', () => {
     expect((await command('list')).out).toContain('kept');
   });
 
+  it('restores a store whose memories are outside the data directory once told where', async () => {
+    await command('store', 'kept elsewhere');
+    const [storage, disk] = [path.join(directory, 'data', 'storage'), path.join(directory, 'disk')];
+    renameSync(storage, disk);
+    symlinkSync(disk, storage);
+    await command('backup');
+    await command('store', 'stored later');
+    const refused = await command('restore', '--overwrite');
+    expect(refused).toMatchObject({ exitCode: 1, err: expect.stringContaining('use --storage <dir>') });
+    expect(refused.err).not.toContain('localStoragePath');
+    expect(await command('restore', '--overwrite', '--storage', disk)).toMatchObject({ exitCode: 0, err: '' });
+    const { out } = await command('list');
+    expect(out).toContain('kept elsewhere');
+    expect(out).not.toContain('stored later');
+    expect(readdirSync(disk)).toHaveLength(1);
+  });
+
+  it('refuses to restore memories to a folder that it would not read them from', async () => {
+    await command('store', 'kept');
+    await command('backup');
+    await command('store', 'stored later');
+    const disk = path.join(directory, 'disk');
+    expect(await command('restore', '--overwrite', '--storage', disk))
+      .toMatchObject({ exitCode: 1, out: '', err: expect.stringContaining('Leave out --storage') });
+    expect(existsSync(disk)).toBe(false);
+    expect((await command('list')).out).toContain('stored later');
+  });
+
+  it('does not suggest an option it lacks when the folder of another provider is missing', async () => {
+    await command('store', 'kept');
+    const [index, archive] = [path.join(directory, 'data', 'manifest.json'), path.join(directory, 'archive')];
+    const manifest = JSON.parse(readFileSync(index, 'utf8'));
+    manifest.providers.push({ id: 'archive', name: 'Archive', tier: 1, type: 'local', basePath: archive });
+    writeFileSync(index, JSON.stringify(manifest));
+    await command('backup');
+    writeFileSync(index, '{');
+    rmSync(archive, { recursive: true });
+    const { exitCode, err } = await command('restore', '--overwrite');
+    expect(exitCode).toBe(1);
+    expect(err).toContain(`The folder ${archive} of storage provider "archive" is missing. Make it available again`);
+    expect(err).not.toContain('localStoragePath');
+  });
+
   it('does not pass over a damaged memory in silence', async () => {
     await command('store', 'intact');
     await command('store', 'damaged');
@@ -665,6 +713,32 @@ describe('with a real store', () => {
     await expect(lockDirectory(directory, 0)).rejects.toThrow('Another infinite-context command');
     await release();
     expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('can be used again after the disk was full when a run wanted the lock', async () => {
+    jest.spyOn(promises, 'writeFile').mockImplementationOnce(async (file) => {
+      writeFileSync(file as string, '');
+      throw new Error('no space left');
+    });
+    await expect(lockDirectory(directory, 0)).rejects.toThrow('no space left');
+    const release = await lockDirectory(directory, 0);
+    await release();
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('can be used again after a run was killed while it wrote the lock', async () => {
+    const killed = new Promise<void>((resolve) => {
+      jest.spyOn(promises, 'writeFile').mockImplementationOnce((file) => {
+        writeFileSync(file as string, '');
+        resolve();
+        return new Promise(() => { /* It gets no further. */ });
+      });
+    });
+    void lockDirectory(directory, 0);
+    await killed;
+    const release = await lockDirectory(directory, 0);
+    await release();
+    expect(existsSync(path.join(directory, 'cli.lock'))).toBe(false);
   });
 
   it('gives a stale lock to one of several runs that want it', async () => {

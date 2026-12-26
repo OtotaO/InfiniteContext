@@ -170,6 +170,64 @@ describe('IndexManager', () => {
     expect((await fs.readdir(path.dirname(file))).sort()).toEqual(before);
   });
 
+  itWithHnsw('keeps the graph of the last of several overlapping rebuilds', async () => {
+    const rebuilds = ['a', 'b', 'c'].map(id => indexManager.rebuildIndex([chunk(id, [1, 0])], hnsw(), file));
+    expect(await Promise.all(rebuilds)).toEqual([true, true, true]);
+    const { binary } = await read(file);
+    expect((await fs.readdir(path.dirname(file))).sort()).toEqual(['index.json', binary].sort());
+    expect((await search([1, 0])).map(([id]) => id)).toEqual(['c']);
+    expect(reported).toEqual([]);
+  });
+
+  it('does not let a slow rebuild bring back a memory that a later one leaves out', async () => {
+    mockLoad.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return null;
+    });
+    const rebuilds = [
+      indexManager.rebuildIndex([chunk('kept', [1, 0]), chunk('erased', [0, 1])], hnsw(), file),
+      indexManager.rebuildIndex([chunk('invalid', [1])], flat(), file),
+      indexManager.rebuildIndex([chunk('kept', [1, 0])], flat(), file),
+    ];
+    expect(await Promise.all(rebuilds)).toEqual([true, false, true]);
+    expect(await fs.readFile(file, 'utf-8')).not.toContain('erased');
+  });
+
+  it('does not let a merge bring back a memory that a rebuild started during it leaves out', async () => {
+    const source = path.join(dir, 'source.json');
+    await indexManager.rebuildIndex([chunk('kept', [1, 0]), chunk('erased', [0, 1])], flat(), source);
+    expect(await Promise.all([
+      indexManager.mergeIndices([source], file, flat()),
+      indexManager.rebuildIndex([chunk('kept', [1, 0])], flat(), file),
+    ])).toEqual([true, true]);
+    expect((await read(file)).chunks.map((entry: Chunk) => entry.id)).toEqual(['kept']);
+  });
+
+  it('splits what a rebuild that is still running makes of the source', async () => {
+    await indexManager.rebuildIndex([chunk('kept', [1, 0]), chunk('erased', [0, 1])], flat(), file);
+    mockLoad.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return null;
+    });
+    const shards = path.join(dir, 'shards');
+    expect(await Promise.all([
+      indexManager.rebuildIndex([chunk('kept', [1, 0])], hnsw(), file),
+      indexManager.splitIndex(file, shards, 1, flat()),
+    ])).toEqual([true, true]);
+    const shard = await read(path.join(shards, 'shard-0.flat-index.json'));
+    expect(shard.chunks.map((entry: Chunk) => entry.id)).toEqual(['kept']);
+  });
+
+  it('indexes the chunks as they were when the rebuild was called', async () => {
+    for (const params of [flat(), hnsw()]) {
+      const batch = [chunk('a', [1, 0])];
+      const rebuild = indexManager.rebuildIndex(batch, params, file);
+      batch.length = 0;
+      expect(await rebuild).toBe(true);
+      expect((await search([1, 0])).map(([id]) => id)).toEqual(['a']);
+    }
+  });
+
   itWithHnsw('merges and splits HNSW indexes into real HNSW indexes', async () => {
     const [first, second, merged] = ['first', 'second', 'merged'].map(name => path.join(dir, `${name}.json`));
     await indexManager.rebuildIndex([chunk('a', [1, 0]), chunk('b', [0, 1])], hnsw(), first);

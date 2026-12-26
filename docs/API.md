@@ -56,7 +56,7 @@ await context.storeContent(text, { bucketName: 'notes', bucketDomain: 'work' });
 await context.storePromptAndOutput(prompt, output, { userId: 'user-1' });
 ```
 
-`storeContent` uses the first bucket with that name and domain, or creates it. The defaults are `default` and `general`. `storePromptAndOutput` picks the bucket itself, or uses `overrideBucket: { name, domain }` and learns from it. Both take:
+`storeContent` uses the first bucket that was given that name and domain, or creates it. Traces, and buckets named after a prompt or by a memory extractor, are not used. The defaults are `default` and `general`. `storePromptAndOutput` picks the bucket itself, or uses `overrideBucket: { name, domain }` and learns from it. Both take:
 
 | Option | Meaning |
 | --- | --- |
@@ -99,9 +99,9 @@ Resolves to `{ chunk, score }[]`, best first. Chunks are copies.
 A `MemoryQuery` selects by `userId`, `domain`, `bucket` or `bucketName` (a name), `bucketId`, `tag`, `tags` (all of them) and `sensitivity`. All given fields must match, and `{}` matches everything. A bucket filter includes the buckets below it. Hand-written facts have no bucket ID, so `bucketId` never matches them.
 
 - **`listMemories(query?)`** returns `{ chunks, profileMemories, userProfiles }`. Expired and deleted ones need `includeExpired`, `includeDeleted`.
-- **`redactMemories(query, reason?, options?)`** and **`deleteMemories(query, reason?, options?)`** erase content, expired memories included, and return `{ matched, changed, held? }`. They reject a filter that is present but empty. `options.overrideLegalHold` includes memories on legal hold. The change applies at once; await `flush()` for storage.
+- **`redactMemories(query, reason?, options?)`** and **`deleteMemories(query, reason?, options?)`** erase content, expired memories included, and return `{ matched, changed, held? }`. They reject a filter that is present but empty, or unknown. `options.overrideLegalHold` includes memories on legal hold. In a store written before the changes in the [changelog](../CHANGELOG.md), a memory that has not been readable since is counted as `held` if it may match. The change applies at once; await `flush()` for storage.
 - **`purgeExpired(reason?)`** deletes the content of what has expired, profiles included.
-- **`exportMemories(query?)`** returns what `listMemories` does, and leaves a receipt.
+- **`exportMemories(query?)`** returns what `listMemories` does, and leaves a receipt. It rejects the same filters as an erasure.
 - **`getGovernanceReceipts()`**, **`verifyGovernanceReceipts()`** (→ `{ valid, brokenIndex, count }`) and **`getSigningJwks()`** (public keys for others to verify with). See [ADR 0002](adr/0002-governance-receipts.md) for what receipts prove.
 
 Extracted user profiles are only matched by queries for everything or for a user, not by queries for a domain, bucket, tag or sensitivity. See [ADR 0001](adr/0001-profile-memory-governance.md).
@@ -116,7 +116,7 @@ Extracted user profiles are only matched by queries for everything or for a user
 ### Backup and recovery
 
 - **`createBackup({ backupPath, maxBackups, includeBuckets, excludeBuckets })`** backs up to `<basePath>/backups` unless told otherwise, and resolves to the backup's metadata.
-- **`recoverFromBackup({ backupId, backupPath, overwriteExisting, keepReplacedData })`** replaces the store with a backup, by default the one `findLatestBackup()` names, after checking all its hashes. It throws if that fails, leaving the store as it was. A store that holds data is only replaced with `overwriteExisting: true`. Everything stored since is then removed, also from local providers added after the backup; if the folder of one is unavailable, once it is back. Content held by other providers is not deleted there. `localStoragePath` and `localStoragePaths` (provider ID to folder) default to the providers configured on the instance.
+- **`recoverFromBackup({ backupId, backupPath, overwriteExisting, keepReplacedData })`** replaces the store with a backup, by default the one `findLatestBackup()` names, after checking all its hashes. It throws if that fails, leaving the store as it was, unless the error says that the backup was recovered but the store could not be opened. A store that holds data is only replaced with `overwriteExisting: true`. Everything stored since is then removed, memories on legal hold included, also from local providers added after the backup; if the folder of one is unavailable, once it is back. It refuses if the folder of a provider that is in the backup or configured on the instance is missing. In a folder outside the store it only removes what this store kept there, and it leaves such a folder alone, with a warning, if the provider is given another one. A copy of a store shares these folders with the original, so what is erased in one is gone from both; recovering a backup of the original into the copy is refused while they do. Content held by other providers is not deleted there. `localStoragePath` and `localStoragePaths` (provider ID to folder) default to the providers configured on the instance. Another folder than the one the instance reads is refused.
 - **`findLatestBackup(backupPath?)`** resolves to the newest readable backup of this store. Newer ones that cannot be read are reported to the error handler.
 - **`listBackups(backupPath?)`** and **`deleteBackup(backupId, backupPath?)`**.
 
@@ -160,7 +160,7 @@ await manager.shutdown();
 ```
 
 - **Buckets**: `createBucket`, `getBucket(id)` at any depth, `getBuckets()` (roots), `removeBucket(id)`, which erases everything below it, leaves a receipt and throws if it contains a legal hold. A bucket ID can be used once per store.
-- **Chunks**: `createChunk`, `addAndStoreChunk(bucket, chunk, tier?)`, `storeChunk(chunk, tier?)` to save an edited chunk, `retrieveChunk(id)`, `findChunk(id)`, `getAllChunks()`, `getUnhealthyChunks()`. A chunk given to `bucket.addChunk` directly is stored in the background, and `flush()` rejects if that failed. An ID added to a second bucket moves there. An erased chunk cannot be stored again under its ID.
+- **Chunks**: `createChunk`, `addAndStoreChunk(bucket, chunk, tier?)`, `storeChunk(chunk, tier?)` to save an edited chunk, `retrieveChunk(id)`, `findChunk(id)`, `getAllChunks()`, `getUnhealthyChunks()`. A chunk given to `bucket.addChunk` directly is stored in the background, and `flush()` rejects if that failed. An ID added to a second bucket moves there. An erased chunk cannot be stored again under its ID, nor an erased profile. A copy added before `initialize()` of a chunk that the store has erased, or holds in another version on legal hold, is dropped with a warning. So is a fact given before `initialize()` for one on legal hold.
 - **Search**: `searchMemory`, `flatSearchMemory`, `searchBuckets`, `findRelevantBuckets`, `embed`, `embedQuery`.
 - **Monitoring**: `configureMemoryMonitoring(config)`, `startMemoryMonitoring(config?)`, `stopMemoryMonitoring()`, `addAlertHandler`, `removeAlertHandler`.
 - **Providers**: `attachStorageProvider(provider)` connects first, `addStorageProvider(provider)` expects a connected one. `getStorageProvider(s)`, `removeStorageProvider(id)`.
@@ -168,7 +168,7 @@ await manager.shutdown();
 
 ## Bucket and VectorStore
 
-A `Bucket` has a name, a domain, chunks and sub-buckets: `addChunk(s)`, `updateChunk`, `removeChunk`, `search(vector, k, recursive)`, `addSubBucket`, `addExistingSubBucket` (moves a bucket), `getSubBuckets`, `removeSubBucket`, `getAllChunks`, `getChunkCount`. Changes to buckets of a manager are persisted by it. A change that would lose content on legal hold, or bring back erased content, throws.
+A `Bucket` has a name, a domain, chunks and sub-buckets: `addChunk(s)`, `updateChunk`, `removeChunk`, `search(vector, k, recursive)`, `addSubBucket`, `addExistingSubBucket` (moves a bucket within its store), `getSubBuckets`, `removeSubBucket`, `getAllChunks`, `getChunkCount`. Changes to buckets of a manager are persisted by it. A change that would lose content on legal hold, or bring back erased content, throws. So does any change after `shutdown()`.
 
 `VectorStore(dimension?, metric?, path?)` is exact in-memory search with `cosine` (default), `euclidean` or `dot`, usable on its own. Without a dimension it adopts that of the first embedding. `save(path)` writes `<path>.json` and `<path>.index.json`, and `load(path)` reads them.
 

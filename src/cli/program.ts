@@ -4,10 +4,12 @@
  */
 
 import { Command, CommanderError, InvalidArgumentError } from 'commander';
+import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import readline from 'readline';
 import type { Readable, Writable } from 'stream';
+import { pathExists } from '../utils/FileUtils.js';
 import { definedProps } from '../core/ChunkUtils.js';
 import type { Chunk, InfiniteContext, MemoryQuery, StorageTier } from '../index.js';
 
@@ -116,6 +118,8 @@ function tagList(raw: string): string[] {
   if (tags.length === 0) throw new InvalidArgumentError('Expected at least one tag.');
   return tags;
 }
+
+const realPath = (dir: string) => fs.realpath(dir).catch(() => dir);
 
 /** Resolve a directory, expanding the `~` that .env files do not. */
 export function resolveDirectory(raw: string): string {
@@ -653,16 +657,29 @@ export function buildProgram(deps: CliDependencies, session = new CliSession(dep
     .argument('[backup-id]', 'Backup to restore, as shown by "backups"', nonEmpty)
     .option('--from <dir>', 'Directory that holds the backups', nonEmpty)
     .option('--overwrite', 'Replace the data that is already there')
+    .option('--storage <dir>', 'Where to put the memories, if that is outside the data directory', nonEmpty)
     .action(async (backupId: string | undefined, options) => {
       // A store that is too damaged to load is a reason to restore it.
       const context = await session.openUnloaded(program.opts(), 'unused');
       const backupPath = options.from ? resolveDirectory(options.from) : undefined;
       const chosen = backupId ?? (await context.findLatestBackup(backupPath)).id;
+      const storage = options.storage && resolveDirectory(options.storage);
+      const standard = path.join(session.basePath, 'storage');
+      if (storage && await pathExists(standard) && await realPath(storage) !== await realPath(standard)) {
+        throw new Error(`Memories are read from ${standard} as long as it exists. Leave out --storage, or move that folder away first.`);
+      }
       const restored = await session.finish('restore', () => context.recoverFromBackup({
         backupId: chosen,
         ...(backupPath ? { backupPath } : {}),
         overwriteExisting: Boolean(options.overwrite),
+        ...(storage ? { localStoragePath: storage } : {}),
       }).catch((error: unknown) => {
+        if (error instanceof Error && error.message.includes('pass localStoragePath')) {
+          throw new Error(error.message.replace('pass localStoragePath', 'use --storage <dir>'), { cause: error });
+        }
+        if (error instanceof Error && error.message.includes(', or name another one in localStoragePaths')) {
+          throw new Error(error.message.replace(', or name another one in localStoragePaths', ''), { cause: error });
+        }
         if (error instanceof Error && error.message.includes('overwriteExisting')) {
           throw new Error('There is already data here. Use --overwrite to replace it.', { cause: error });
         }

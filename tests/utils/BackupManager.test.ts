@@ -2,8 +2,10 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'crypto';
+import { InfiniteContext } from '../../src/index.js';
 import { MemoryManager } from '../../src/core/MemoryManager.js';
 import { Chunk } from '../../src/core/types.js';
+import { LocalStorageProvider } from '../../src/providers/LocalStorageProvider.js';
 import {
   BackupMetadata,
   createBackup, findLatestBackup,
@@ -466,6 +468,30 @@ describe('recoverFromBackup', () => {
       expect(await fs.readdir(root)).not.toContain('archive');
     });
 
+    it('also empties the folder used so far if it is inside the store, else reports it, when the caller names another one', async () => {
+      const localStoragePaths = { archive: path.join(root, 'current') };
+      await fs.mkdir(localStoragePaths.archive);
+      const manifest = await fs.readFile(path.join(store, 'manifest.json'), 'utf-8');
+      await recover({ localStoragePaths });
+      expect((await fs.readdir(archive)).sort()).toEqual(Object.values(names).sort());
+      expect(reported.map(({ message }) => message)).toEqual([expect.stringMatching(`Files in ${archive} were left alone`)]);
+
+      await fs.rename(archive, path.join(store, 'old'));
+      await fs.writeFile(path.join(store, 'manifest.json'), manifest.replace(JSON.stringify(archive), '"old"'));
+      await recover({ localStoragePaths });
+      expect(await fs.readdir(path.join(store, 'old'))).toEqual([]);
+    });
+
+    it.each(['damaged', 'without the provider'])('reports or removes what is in a folder that the caller names if the index is %s', async state => {
+      const manifest = await readManifest(store);
+      manifest.providers.pop();
+      await fs.writeFile(path.join(store, 'manifest.json'), state === 'damaged' ? '{' : JSON.stringify(manifest));
+      await recover({ localStoragePaths: { archive } });
+      expect(await fs.readdir(archive)).toHaveLength(state === 'damaged' ? 4 : 0);
+      expect(reported.map(({ message }) => message)).toEqual(state === 'damaged'
+        ? [expect.stringMatching(`Files in ${archive} were left alone: 4 of them`)] : []);
+    });
+
     it('leaves the removal to the recovered store when the directory is unavailable', async () => {
       const unmounted = path.join(root, 'unmounted');
       await fs.rename(archive, unmounted);
@@ -547,6 +573,356 @@ describe('recoverFromBackup', () => {
         expect(Object.values(await all())).toEqual(expect.arrayContaining(Object.values(live)));
       }
     }, 60_000);
+  });
+
+  describe('with a second local provider in the backup', () => {
+    let archive: string;
+    let blobs: Record<string, string>;
+    let manifest: { providers: unknown[]; chunks: unknown[]; pendingErasures?: unknown[] };
+    const key = randomUUID();
+    const recover = (options: object = {}) => recoverFromBackup({ targetPath: store, overwriteExisting: true, ...options });
+    const at = (name: string) => ({ providerId: 'archive', key: name });
+    const write = (name: string, content: string) =>
+      fs.writeFile(path.join(archive, name), JSON.stringify(chunk(name, content)));
+    const save = () => fs.writeFile(path.join(store, 'manifest.json'), JSON.stringify(manifest));
+
+    beforeEach(async () => {
+      archive = path.join(root, 'archive');
+      blobs = await writeStore();
+      await fs.mkdir(archive);
+      await write(key, 'archived memory');
+      manifest = await readManifest(store);
+      manifest.providers.push({ id: 'archive', name: 'Archive', tier: 1, type: 'local', basePath: archive });
+      manifest.chunks.push({ id: key, location: at(key), healthy: true });
+      await save();
+    });
+
+    it('keeps memories that the backup refers to but could not copy', async () => {
+      const before = { ...await snapshot(store), ...await snapshot(archive) };
+      const away = path.join(root, 'away');
+      await fs.mkdir(away);
+      await fs.rename(archive, path.join(away, 'archive'));
+      await fs.rename(blobs.c2, path.join(away, 'c2'));
+      expect((await createBackup({ basePath: store })).stats.missingChunkCount).toBe(2);
+      await fs.rename(path.join(away, 'archive'), archive);
+      await fs.rename(path.join(away, 'c2'), blobs.c2);
+
+      await recover();
+      expect({ ...await snapshot(store), ...await snapshot(archive) }).toEqual(before);
+    });
+
+    it('removes only what this store kept in a folder that others may use too', async () => {
+      await createBackup({ basePath: store });
+      const [newer, foreign] = [randomUUID(), randomUUID()];
+      await write(newer, 'stored after the backup');
+      await write(foreign, 'of another store');
+      manifest.chunks.push({ id: newer, location: at(newer), healthy: true });
+      await save();
+      await recover();
+      expect((await fs.readdir(archive)).sort()).toEqual([key, foreign].sort());
+    });
+
+    it('refuses while the folder is away, so that a pending erasure is not forgotten', async () => {
+      await createBackup({ basePath: store });
+      const erased = randomUUID();
+      await write(erased, 'erased while the disk was away');
+      manifest.pendingErasures = [{ kind: 'remove', location: at(erased) }];
+      await save();
+      const before = await snapshot(store);
+      await fs.rename(archive, `${archive}-away`);
+      await expect(recover()).rejects.toThrow(`The folder ${archive} of storage provider "archive" is missing`);
+      expect(await snapshot(store)).toEqual(before);
+      expect(await fs.readdir(root)).not.toContain('archive');
+
+      await fs.rename(`${archive}-away`, archive);
+      await recover();
+      expect(await fs.readdir(archive)).toEqual([key]);
+    });
+
+    it('puts the blobs back where the store kept them when its index is damaged', async () => {
+      await createBackup({ basePath: store });
+      const newer = randomUUID();
+      await write(newer, 'stored after the backup');
+      await fs.writeFile(path.join(store, 'manifest.json'), '{');
+      await recover();
+      expect((await fs.readdir(store)).sort()).toEqual(['backups', 'governance', 'manifest.json', 'storage']);
+      expect((await readManifest(store)).providers[1].basePath).toBe(archive);
+      expect((await fs.readdir(archive)).sort()).toEqual([key, newer].sort());
+      expect(reported.map(({ message }) => message)).toEqual([
+        expect.stringMatching(`Files in ${archive} were left alone: 1 of them`),
+      ]);
+    });
+
+    it('does not guess another folder when the index is damaged and the recorded one is away', async () => {
+      await createBackup({ basePath: store });
+      await fs.writeFile(path.join(store, 'manifest.json'), '{');
+      await fs.rename(archive, `${archive}-away`);
+      const before = await snapshot(store);
+      await expect(recover()).rejects.toThrow(`The folder ${archive} of storage provider "archive" is missing`);
+      expect(await snapshot(store)).toEqual(before);
+      await recover({ localStoragePaths: { archive: `${archive}-away` } });
+      expect(await fs.readdir(`${archive}-away`)).toEqual([key]);
+    });
+
+    it('refuses to create the recorded folder anew when the index is damaged, even if the caller names it', async () => {
+      await createBackup({ basePath: store });
+      await fs.writeFile(path.join(store, 'manifest.json'), '{');
+      await fs.rename(archive, `${archive}-away`);
+      await expect(recover({ localStoragePaths: { archive } })).rejects.toThrow(`The folder ${archive} of storage provider "archive" is missing`);
+      expect(await fs.readdir(root)).not.toContain('archive');
+    });
+
+    it('removes what a provider added since kept in the same folder', async () => {
+      await createBackup({ basePath: store });
+      const [newer, erased, foreign] = [randomUUID(), randomUUID(), randomUUID()];
+      await write(newer, 'stored after the backup');
+      await write(erased, 'erased after the backup');
+      await write(foreign, 'of another store');
+      manifest.providers.push({ id: 'added', name: 'Added', tier: 1, type: 'local', basePath: archive });
+      manifest.chunks.push({ id: newer, location: { providerId: 'added', key: newer }, healthy: true });
+      manifest.pendingErasures = [{ kind: 'remove', location: { providerId: 'added', key: erased } }];
+      await save();
+      await recover();
+      expect((await fs.readdir(archive)).sort()).toEqual([key, foreign].sort());
+    });
+
+    it.each([
+      ['lists', 2],
+      ['does not list', 1],
+    ])('carries out a pending erasure of a memory that the backup could not copy, if it %s the provider', async (_case, listed) => {
+      const { providers } = manifest;
+      manifest.providers = providers.slice(0, listed);
+      await save();
+      await fs.rename(archive, `${archive}-away`);
+      await createBackup({ basePath: store });
+      Object.assign(manifest, { providers, chunks: manifest.chunks.slice(0, 2), pendingErasures: [{ kind: 'remove', location: at(key) }] });
+      await save();
+      await fs.rename(`${archive}-away`, archive);
+      await recover();
+      expect(await fs.readdir(archive)).toEqual([]);
+    });
+
+    it('reports newer files in a folder outside the store when a new index was started since', async () => {
+      await createBackup({ basePath: store });
+      const newer = randomUUID();
+      await write(newer, 'stored after the backup');
+      Object.assign(manifest, { buckets: [], chunks: [] });
+      await save();
+      await recover();
+      expect((await fs.readdir(archive)).sort()).toEqual([key, newer].sort());
+      expect(reported.map(({ message }) => message)).toEqual([
+        expect.stringMatching(`Files in ${archive} were left alone: 1 of them`),
+      ]);
+    });
+
+    it('puts the blobs back where the store kept them when a new index does not list the provider', async () => {
+      await createBackup({ basePath: store });
+      Object.assign(manifest, { providers: manifest.providers.slice(0, 1), buckets: [], chunks: [] });
+      await save();
+      await recover();
+      expect((await fs.readdir(store)).sort()).toEqual(['backups', 'governance', 'manifest.json', 'storage']);
+      expect((await readManifest(store)).providers[1].basePath).toBe(archive);
+      expect(await fs.readdir(archive)).toEqual([key]);
+    });
+
+    it('erases in the folder of a provider that was removed since', async () => {
+      await createBackup({ basePath: store });
+      const [newer, erased] = [randomUUID(), randomUUID()];
+      await write(newer, 'stored after the backup');
+      await write(erased, 'erased after the backup');
+      manifest.providers.pop();
+      manifest.chunks.push({ id: newer, location: at(newer), healthy: true });
+      manifest.pendingErasures = [{ kind: 'remove', location: at(erased) }];
+      await save();
+      await recover();
+      expect(await fs.readdir(archive)).toEqual([key]);
+    });
+
+    it('removes newer memories from the old folder inside the store when the caller names another one', async () => {
+      const [old, current] = [path.join(store, 'old'), path.join(root, 'current')];
+      await fs.rename(archive, old);
+      Object.assign(manifest.providers[1] as object, { basePath: 'old' });
+      await save();
+      await createBackup({ basePath: store });
+      const newer = randomUUID();
+      await fs.writeFile(path.join(old, newer), 'stored after the backup');
+      manifest.chunks.push({ id: newer, location: at(newer), healthy: true });
+      await save();
+      await recover({ localStoragePaths: { archive: current } });
+      expect(await fs.readdir(old)).toEqual([]);
+      expect(await fs.readdir(current)).toEqual([key]);
+    });
+
+    it('keeps and reports the only copy of a memory in the old folder when the caller names another one', async () => {
+      const old = path.join(store, 'old');
+      Object.assign(manifest.providers[1] as object, { basePath: 'old' });
+      await save();
+      await createBackup({ basePath: store });
+      await fs.rename(archive, old);
+      await recover({ localStoragePaths: { archive: path.join(root, 'current') } });
+      expect(await fs.readdir(old)).toEqual([key]);
+      expect(reported.map(({ message }) => message)).toEqual([expect.stringMatching(`Files in ${old} were left alone: 1 of them`)]);
+    });
+
+    it('reports a missing old folder that may come back, unless it was only renamed', async () => {
+      await createBackup({ basePath: store });
+      const renamed = `${archive}-renamed`;
+      await fs.rename(archive, renamed);
+      const index = await fs.readFile(path.join(store, 'manifest.json'));
+      await recover({ localStoragePaths: { archive: renamed } });
+      expect(reported).toEqual([]);
+      await fs.writeFile(path.join(store, 'manifest.json'), index);
+      await recover({ localStoragePaths: { archive: path.join(root, 'current') } });
+      expect(reported.map(({ message }) => message)).toEqual([
+        expect.stringMatching(`Files in ${archive} were left alone: .* this one is missing`),
+      ]);
+    });
+
+    it('does not touch the folders of the original when a copy of its store is recovered', async () => {
+      await createBackup({ basePath: store });
+      const newer = randomUUID();
+      await write(newer, 'stored after the backup');
+      manifest.chunks.push({ id: newer, location: at(newer), healthy: true });
+      await save();
+      const targetPath = path.join(root, 'copy');
+      await fs.cp(store, targetPath, { recursive: true });
+      const before = await snapshot(archive);
+      await expect(recover({ targetPath })).rejects.toThrow(`is also used by the store at ${store}`);
+      await recover({ targetPath, localStoragePaths: { archive: path.join(targetPath, 'archive') } });
+      expect(await snapshot(archive)).toEqual(before);
+      // A store that was moved, not copied, still uses its folder.
+      await fs.cp(path.join(store, 'manifest.json'), path.join(targetPath, 'manifest.json'));
+      await fs.rm(store, { recursive: true });
+      await recover({ targetPath });
+      expect(await fs.readdir(archive)).toEqual([key]);
+    });
+
+    it('leaves the old folder outside the store alone, and says so, when the caller names another one', async () => {
+      const current = path.join(root, 'current');
+      await createBackup({ basePath: store });
+      const before = await snapshot(archive);
+      await recover({ localStoragePaths: { archive: current } });
+      expect(await snapshot(archive)).toEqual(before);
+      expect(await fs.readdir(current)).toEqual([key]);
+      expect(reported.map(({ message }) => message)).toEqual([
+        expect.stringMatching(`Files in ${archive} were left alone: Storage provider "archive" now uses another folder`),
+      ]);
+    });
+
+    it('recovers a store that keeps the blobs of both in one folder', async () => {
+      await fs.rename(path.join(archive, key), path.join(store, 'storage', key));
+      Object.assign(manifest.providers[1] as object, { basePath: 'storage' });
+      await save();
+      const before = await snapshot(store);
+      await createBackup({ basePath: store });
+      await fs.writeFile(path.join(store, 'storage', randomUUID()), 'stored after the backup');
+      await recover();
+      expect(await snapshot(store)).toEqual(before);
+    });
+
+    it('gives a further provider a folder that no other one uses', async () => {
+      const targetPath = path.join(root, 'target');
+      const recoverInto = async () => {
+        const { id } = await createBackup({ basePath: store });
+        await recoverFromBackup({ targetPath, backupPath: backups, backupId: id, overwriteExisting: true });
+      };
+      await recoverInto();
+      const cold = path.join(root, 'cold');
+      const coldKey = randomUUID();
+      await fs.mkdir(cold);
+      await fs.writeFile(path.join(cold, coldKey), JSON.stringify(chunk(coldKey, 'cold memory')));
+      // Listed first, so that it would get the folder that the archive got before.
+      manifest.providers.splice(1, 0, { id: 'cold', name: 'Cold', tier: 1, type: 'local', basePath: cold });
+      manifest.chunks.push({ id: coldKey, location: { providerId: 'cold', key: coldKey }, healthy: true });
+      await save();
+      for (let round = 0; round < 2; round++) {
+        await recoverInto();
+        const { providers } = await readManifest(targetPath);
+        expect(new Set(providers.map(({ basePath }: { basePath: string }) => basePath)).size).toBe(3);
+        expect(await contents(targetPath)).toEqual(['archived memory', 'cold memory', 'first memory', 'second memory']);
+      }
+    });
+  });
+
+  it('has an index at every moment, or a killed recovery would leave a store that opens empty', async () => {
+    await writeStore();
+    await createBackup({ basePath: store });
+    const rename = fs.rename;
+    const missing: string[] = [];
+    let moves = 0;
+    jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      moves++;
+      if (!(await fs.readdir(store)).includes('manifest.json')) missing.push(String(from));
+      return rename(from, to);
+    });
+    await recoverFromBackup({ targetPath: store, overwriteExisting: true });
+    expect(moves).toBeGreaterThan(0);
+    expect(missing).toEqual([]);
+  });
+
+  describe('of an open store', () => {
+    const open = async (options: object = {}) => {
+      const context = new InfiniteContext({ basePath: store, embeddingFunction: async text => [text.length, 1], ...options });
+      await context.initialize({ initializeCategorizer: false });
+      return context;
+    };
+
+    it('changes nothing if the folder of a configured provider is missing', async () => {
+      const first = await open();
+      await first.storeContent('before the backup', { summarize: false });
+      await first.createBackup();
+      await first.shutdown();
+
+      const archive = path.join(root, 'archive');
+      const context = await open({ storageProviders: [new LocalStorageProvider(archive, { id: 'archive' })] });
+      await context.storeContent('after the backup', { summarize: false });
+      await fs.rename(archive, `${archive}-away`);
+      await expect(context.recoverFromBackup({ overwriteExisting: true })).rejects.toThrow(`The folder ${archive}`);
+      expect(context.listMemories().chunks.map(({ content }) => content).sort()).toEqual(['after the backup', 'before the backup']);
+      await fs.rename(`${archive}-away`, archive);
+      await context.shutdown();
+    });
+
+    it('keeps its memories if its own folder outside the store is missing', async () => {
+      const disk = path.join(root, 'disk');
+      const context = await open({ storageProviders: [new LocalStorageProvider(disk)] });
+      await context.storeContent('before the backup', { summarize: false });
+      await context.createBackup();
+      await fs.rename(disk, `${disk}-away`);
+      await expect(context.recoverFromBackup({ overwriteExisting: true })).rejects.toThrow(`The folder ${disk}`);
+      expect(context.listMemories().chunks.map(({ content }) => content)).toEqual(['before the backup']);
+      await fs.mkdir(disk);
+      await context.recoverFromBackup({ overwriteExisting: true });
+      expect(context.listMemories().chunks.map(({ content }) => content)).toEqual(['before the backup']);
+      await context.shutdown();
+    });
+
+    it('refuses folders that it would not read afterwards', async () => {
+      const [archive, other] = [path.join(root, 'archive'), path.join(root, 'other')];
+      const context = await open({ storageProviders: [new LocalStorageProvider(archive, { id: 'archive' })] });
+      await context.storeContent('before the backup', { summarize: false });
+      await context.createBackup();
+      for (const options of [{ localStoragePath: other }, { localStoragePaths: { archive: other } }]) {
+        await expect(context.recoverFromBackup({ overwriteExisting: true, ...options })).rejects.toThrow('This instance reads the memories');
+      }
+      expect(context.listMemories().chunks).toHaveLength(1);
+      await context.recoverFromBackup({ overwriteExisting: true, localStoragePath: path.join(store, 'storage'), localStoragePaths: { archive } });
+      expect(context.listMemories().chunks).toHaveLength(1);
+      await context.shutdown();
+    });
+
+    it('says that the store was replaced if it cannot be opened afterwards', async () => {
+      const context = await open();
+      await context.storeContent('before the backup', { summarize: false });
+      await context.createBackup();
+      await context.storeContent('after the backup', { summarize: false });
+      jest.spyOn(MemoryManager.prototype, 'initialize').mockRejectedValueOnce(new Error('disk failure'));
+      await expect(context.recoverFromBackup({ overwriteExisting: true }))
+        .rejects.toThrow('The backup was recovered, but the store could not be opened: disk failure');
+      await context.initialize({ initializeCategorizer: false });
+      expect(context.listMemories().chunks.map(({ content }) => content)).toEqual(['before the backup']);
+      await context.shutdown();
+    });
   });
 
   it('says so when it passes over a newer backup', async () => {

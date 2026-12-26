@@ -22,7 +22,7 @@ graph TD
 - **InfiniteContext** (`src/index.ts`): the public facade. It turns options into chunks, picks buckets and wires the parts together.
 - **MemoryManager**: owns one store. It keeps buckets, stored content, profiles, receipts and the search index in step, and does all persistence.
 - **Bucket** and **VectorStore**: a tree of named buckets, each holding chunks with exact search. An ID is held by one bucket at a time. Every change is reported to the manager as an event.
-- **HierarchicalRetriever**: one index over all live chunks, updated incrementally. It narrows down by domain, category and trace, or searches flat. From 2,000 chunks it searches an HNSW graph where `hnswlib-node` is installed. The graph is built in the background in short slices, and searches scan exactly until it is ready. Candidates are re-ranked exactly, and widened until no other memory can win through its weight; if that takes too many, the search scans exactly.
+- **HierarchicalRetriever**: one index over all live chunks, updated incrementally. It narrows down by domain, category and trace, or searches flat. From 2,000 chunks it searches an HNSW graph where `hnswlib-node` is installed. The graph is built in the background in short slices, and searches scan exactly until it is ready. Large batches added later are inserted the same way. Candidates are re-ranked exactly, and widened until no other memory can win through its weight; if that takes too many, the search scans exactly.
 - **ProfileStore**: facts written by hand and profiles extracted from episodes ([ADR 0001](adr/0001-profile-memory-governance.md)).
 - **GovernanceLedger**: signed, hash-chained receipts and their keyring ([ADR 0002](adr/0002-governance-receipts.md)).
 - **ManifestStore**: reads and atomically writes `manifest.json`, and detects another process writing it.
@@ -57,7 +57,7 @@ The manifest holds a chunk's scoping metadata (user, domain, tags, sensitivity, 
 - **Writes are atomic.** A crash leaves the old or the new version of a file, never half of one. A damaged or newer manifest is refused and left untouched.
 - **The manifest goes first.** A stored copy is only deleted or replaced after the manifest on disk no longer needs it. If the manifest cannot be written, nothing is deleted.
 - **Erasures survive failure.** The manifest records an erasure before content is overwritten. From then on the original is not loaded again, and the overwrite is retried until it succeeds. `flush()` rejects while one is outstanding.
-- **Erasure covers what was derived.** Embeddings, summaries, copied metadata, inferred tags and bucket names go too. A bucket the categorizer named after words of a prompt is renamed when that prompt is erased, even if others were filed there. Scoping metadata stays, so the marker can still be found.
+- **Erasure covers what was derived.** Embeddings, summaries, copied metadata, inferred tags and bucket names go too, also from memories that were exported and imported. A bucket the categorizer named after words of a prompt is renamed when that prompt is erased, even if others were filed there. Scoping metadata stays, so the marker can still be found.
 - **One writer.** A second process writing the same store gets an error instead of overwriting the first one's changes. It is a check before writing, not a lock.
 
 They do not extend to backups, exports, the storage medium (SSD wear levelling, filesystem snapshots) or a provider's own backups.
@@ -66,5 +66,6 @@ They do not extend to backups, exports, the storage medium (SSD wear levelling, 
 
 - A crash after a chunk was written and before the manifest was saved leaves a file in `storage/` that the manifest does not list. The memory was never confirmed as stored, but its text stays in that file. It is not deleted automatically, because a file that is missing from the manifest may also be all that is left of a damaged store.
 - All chunks and embeddings are held in memory. The manifest is rewritten as a whole on each change, and is the first thing to slow down in large stores.
+- The HNSW graph is approximate. Among many thousands of nearly identical memories, such as messages that differ in a number, it can miss other ones. Leave `hnswlib-node` out to always search exactly.
 - No encryption, access control or multi-process use.
 - IVF indexes are reserved but not implemented.

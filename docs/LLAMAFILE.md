@@ -209,7 +209,11 @@ infinite-context restore --overwrite
 - `backups`: lists them; `--from <dir>` reads another directory.
 - `restore [backup-id]`: restores the given backup, or the most recent one.
   `--from <dir>` reads another directory. A store that holds data is only
-  replaced with `--overwrite`, which discards everything stored since. The most
+  replaced with `--overwrite`, which discards everything stored since,
+  memories on legal hold included.
+  `--storage <dir>` is needed if the memories are kept outside the data directory,
+  also if its `storage` is a symbolic link. It is refused while the data directory
+  has a `storage` directory of its own, because that is what is read. The most
   recent backup is the newest readable one of this data directory. If the directory
   has none of it and it is not clear which other one is meant, give an ID. The command prints the ID of
   the backup it restored: check it if there was a warning about a skipped one.

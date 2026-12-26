@@ -21,7 +21,7 @@ import { forEachConcurrent } from './Concurrency.js';
 import { errorHandler, StorageError, ErrorCodes } from './ErrorHandler.js';
 import { ensurePrivateDir, pathExists, writeFileAtomic } from './FileUtils.js';
 import { calculateChunkHash, matchesHash } from './IntegrityVerifier.js';
-import { isDeleted, isOnLegalHold, isTombstone, sanitizeChunkForExport } from './MemorySafety.js';
+import { isDeleted, isInferredName, isOnLegalHold, isTombstone, sanitizeChunkForExport } from './MemorySafety.js';
 
 /**
  * Export format. JSON files are parsed as a whole, which limits an import to
@@ -186,6 +186,7 @@ class SkipRecord extends Error {}
 const gzipAsync = promisify(gzip);
 const DEFAULT_BUCKET_NAME = 'default';
 const DEFAULT_DOMAIN = 'general';
+const ERASED_BUCKET_NAME = 'erased';
 
 const EXPORT_CHUNKS_PER_BUFFER = 256;
 /** Every stored chunk waits for a manifest write; chunks stored together share one. */
@@ -328,7 +329,8 @@ export class DataPortabilityManager {
     result.skippedInvalidChunks.sort((a, b) => a.index - b.index);
 
     if (options.memoryManager && !options.dryRun) {
-      for (const bucket of run.createdBuckets.values()) {
+      // Innermost first.
+      for (const bucket of Array.from(run.createdBuckets.values()).reverse()) {
         if (bucket.getChunkCount(true, true) === 0 && bucket.getSubBuckets().size === 0) {
           options.memoryManager.removeBucket(bucket.getId());
         }
@@ -399,7 +401,7 @@ export class DataPortabilityManager {
 
       // The store may have changed while models were running: an id that was free
       // may be in use now, and a memory may have been erased.
-      const bucket = this.resolveConflict(chunk, originalId, options) ?? this.getOrCreateBucket(chunk.metadata, run);
+      const bucket = this.resolveConflict(chunk, originalId, options) ?? this.getOrCreateBucket(chunk.metadata, isMarker, run);
       const stored = await this.store(bucket, chunk, run);
       if (stored.id !== originalId) result.renamedChunkIds.push({ from: originalId, to: stored.id });
       return stored.id;
@@ -481,25 +483,72 @@ export class DataPortabilityManager {
   }
 
   /** The bucket a chunk came from if it still exists, else one with the wanted name and domain. */
-  private getOrCreateBucket(metadata: Metadata, { options, createdBuckets }: ImportRun): Bucket {
+  private getOrCreateBucket(metadata: Metadata, isMarker: boolean, { options, createdBuckets }: ImportRun): Bucket {
     const memoryManager = options.memoryManager!;
     const buckets = Array.from(memoryManager.getBuckets().values());
     const name = options.bucketName || (typeof metadata.bucketName === 'string' && metadata.bucketName) || DEFAULT_BUCKET_NAME;
     const domain = options.bucketDomain || metadata.domain || DEFAULT_DOMAIN;
+    const filing = options.bucketName ? undefined : filingOf(metadata);
     const matches = (bucket: Bucket) => bucket.getName() === name && bucket.getDomain() === domain;
 
     const existing = buckets.flatMap(bucket => bucket.selfAndDescendants())
       .find(bucket => bucket.getId() === metadata.bucketId && matches(bucket))
-      ?? buckets.find(matches);
+      ?? (filing ? undefined : buckets.find(matches));
     if (existing) return existing;
+    // The marker of an erased chunk no longer tells whether its bucket was named after
+    // a prompt. Such a name must not come back without content that keeps it.
+    if (isMarker && !options.bucketName) {
+      const erased = (bucket: Bucket) => bucket.getName() === ERASED_BUCKET_NAME && bucket.getDomain() === domain;
+      const all = buckets.flatMap(bucket => bucket.selfAndDescendants());
+      const shared = all.find(matches) ?? buckets.find(erased);
+      if (shared) return shared;
+      const created = memoryManager.createBucket({ name: ERASED_BUCKET_NAME, domain, description: 'Markers of erased memories' });
+      createdBuckets.set(created.getId(), created);
+      return created;
+    }
 
-    const created = memoryManager.createBucket({ name, domain, description: `Imported bucket for ${name} (${domain})` });
-    createdBuckets.set(created.getId(), created);
-    return created;
+    const track = (bucket: Bucket): Bucket => {
+      createdBuckets.set(bucket.getId(), bucket);
+      return bucket;
+    };
+    if (filing) {
+      const { category, inferred } = filing;
+      const under = (parent: Bucket, child: string, isTrace: boolean) => Array.from(parent.getSubBuckets().values())
+        .find(bucket => bucket.getName() === child && bucket.getDomain() === domain && bucket.isTrace() === isTrace);
+      let parent = category === domain ? undefined
+        : buckets.find(bucket => bucket.getName() === category && bucket.getDomain() === domain);
+      if (!parent) {
+        const root = buckets.find(bucket => bucket.getName() === domain && bucket.getDomain() === domain)
+          ?? track(memoryManager.createBucket({ name: domain, domain, description: `Memory domain: ${domain}` }));
+        parent = under(root, category, false) ?? track(root.addSubBucket({
+          name: category, domain, description: `Memory category: ${category}`, nameIsDerived: inferred.includes('category'),
+        }));
+      }
+      return under(parent, name, true) ?? track(parent.addSubBucket({
+        name, domain, description: `Memory trace: ${name}`, isTrace: true, nameIsDerived: inferred.includes('trace'),
+      }));
+    }
+    return track(memoryManager.createBucket({
+      name, domain, description: `Imported bucket for ${name} (${domain})`,
+      nameIsDerived: !options.bucketName && isInferredName(metadata, name),
+    }));
   }
 }
 
 // --- Chunks -----------------------------------------------------------------
+
+/**
+ * How `storePromptAndOutput` filed a chunk, if it is still where that put it. Labels
+ * not known to be named by a caller count as inferred from its content.
+ */
+function filingOf({ bucketName, memoryHierarchy, categorization }: Metadata): { category: string; inferred: string[] } | undefined {
+  if (!isPlainObject(memoryHierarchy)) return undefined;
+  const { category, trace } = memoryHierarchy;
+  if (typeof category !== 'string' || !category || typeof trace !== 'string' || trace !== bucketName) return undefined;
+  const inferred = isPlainObject(categorization) && Array.isArray(categorization.inferred)
+    ? categorization.inferred : ['category', 'trace'];
+  return { category, inferred };
+}
 
 function isValidEmbedding(embedding: unknown): embedding is number[] {
   return Array.isArray(embedding) && embedding.length > 0 && embedding.every(value => Number.isFinite(value));

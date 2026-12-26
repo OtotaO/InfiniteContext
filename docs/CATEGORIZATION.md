@@ -18,7 +18,7 @@ The categorizer is on whenever an embedding function is available. Turn it off w
 1. If `overrideBucket` is given, that bucket.
 2. Otherwise `metadata.domain` and `metadata.category`, if both are given.
 3. Otherwise the best matching existing category, if one scores above its threshold. If only `metadata.domain` or only `metadata.category` is given, a match is used only when it agrees with that half.
-4. If only a category is given and an existing bucket has that name, that bucket. Whatever is still missing then, the domain or the category, comes from the [memory extractor](EXTENDING.md#memory-extractors), and buckets are created as needed.
+4. If only a category is given and a caller already named a bucket so, that bucket. Whatever is still missing then, the domain or the category, comes from the [memory extractor](EXTENDING.md#memory-extractors), and buckets are created as needed.
 
 A custom memory extractor receives the outcome of steps 2 and 3 as hints and decides itself.
 

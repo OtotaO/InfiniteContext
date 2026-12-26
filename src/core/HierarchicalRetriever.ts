@@ -22,6 +22,14 @@ export const DEFAULT_ANN_THRESHOLD = 2_000;
 /** How long building a graph may keep other work waiting before it yields. */
 const BUILD_SLICE_MS = 10;
 
+/**
+ * Links per point and least search breadth. Many near-identical memories, such as
+ * messages that differ in a number, link mostly to each other: with fewer links
+ * or a narrower search, everything else becomes hard to reach.
+ */
+const ANN_LINKS = 32;
+const MIN_EF_SEARCH = 400;
+
 export interface HierarchicalRetrieverOptions {
   domainK?: number;
   categoryK?: number;
@@ -59,11 +67,13 @@ interface Aggregate {
 interface AnnIndex {
   index: InstanceType<HnswModule['HierarchicalNSW']>;
   /** The episodes that share the point with label i; empty once they are all removed. */
-  episodes: Episode[][];
+  episodes: Array<Map<string, Episode>>;
   /** Label of each episode, by its id. */
   labels: Map<string, number>;
   /** Label of each embedding, by its digest. */
   points: Map<string, number>;
+  /** Episodes added since the graph was built, scanned exactly until they are inserted. */
+  waiting: Map<string, Episode>;
   /** Number of points that have episodes. */
   livePoints: number;
   dimension: number;
@@ -165,8 +175,11 @@ export class HierarchicalRetriever {
    * Incrementally add (or replace) a chunk. Returns false when this retriever
    * should be dropped and rebuilt: the append requires a graph whose native module
    * has not been loaded yet, or the replacement left a graph mostly holes.
+   *
+   * @param inBatch - Insert the chunk into the graphs in the background, so that
+   * a large batch does not keep other work waiting
    */
-  public addChunk(chunk: Chunk): boolean {
+  public addChunk(chunk: Chunk, inBatch = false): boolean {
     if (!isIndexable(chunk)) {
       return this.removeChunk(chunk.id);
     }
@@ -179,14 +192,17 @@ export class HierarchicalRetriever {
 
     const healthy = this.removeChunk(chunk.id);
     const episode = this.insert(chunk);
-    for (const id of ['', episode.traceId]) {
+    const ids = ['', episode.traceId];
+    for (const id of ids) {
       const ann = this.anns.get(id);
-      if (ann && !annAdd(ann, episode)) {
+      if (ann && inBatch) {
+        ann.waiting.set(episode.id, episode);
+      } else if (ann && !annAdd(ann, episode)) {
         this.anns.delete(id);
         this.exactOnly.add(id);
       }
     }
-    if (!this.annBuilding && (this.isAnnDue('') || this.isAnnDue(episode.traceId))) {
+    if (!this.annBuilding && ids.some(id => this.anns.get(id)?.waiting.size || this.isAnnDue(id))) {
       this.startAnnBuild();
     }
     return healthy;
@@ -306,9 +322,12 @@ export class HierarchicalRetriever {
     if (generation !== this.annGeneration) return;
     this.hnsw = hnsw;
 
-    const nextDue = () => ['', ...this.aggregates.keys()].find(id => this.isAnnDue(id));
+    const nextDue = () =>
+      [...this.anns.keys()].find(id => this.anns.get(id)!.waiting.size > 0) ??
+      ['', ...this.aggregates.keys()].find(id => this.isAnnDue(id));
     for (let id = hnsw ? nextDue() : undefined; id !== undefined; id = nextDue()) {
-      await this.buildAnn(hnsw!, id, generation);
+      const ann = this.anns.get(id);
+      await (ann ? this.insertWaiting(ann, id, generation) : this.buildAnn(hnsw!, id, generation));
       if (generation !== this.annGeneration) return;
     }
     this.annBuilding = false;
@@ -338,6 +357,24 @@ export class HierarchicalRetriever {
     this.unfinished = undefined;
     // A trace that was emptied and created again needs a graph of its own.
     if (ann && this.aggregates.get(id) === trace) this.anns.set(id, ann);
+  }
+
+  /** Insert the episodes added to a graph in use, in slices like {@link buildAnn}. */
+  private async insertWaiting(ann: AnnIndex, id: string, generation: number): Promise<void> {
+    let sliceEnd = Date.now() + BUILD_SLICE_MS;
+    for (const [episodeId, episode] of ann.waiting) {
+      if (!annAdd(ann, episode)) {
+        this.anns.delete(id);
+        this.exactOnly.add(id);
+        return;
+      }
+      ann.waiting.delete(episodeId);
+      if (Date.now() >= sliceEnd) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (generation !== this.annGeneration) return;
+        sliceEnd = Date.now() + BUILD_SLICE_MS;
+      }
+    }
   }
 
   private dropExpired(now: Date): void {
@@ -520,16 +557,18 @@ function mayOutweighDefault({ chunk: { memory } }: Episode): boolean {
  * many candidates, the query dimension differs or the native query throws.
  */
 function annTop(ann: AnnIndex, query: Query, k: number): Array<Scored<Episode>> {
-  const episodes = ann.episodes.flat();
+  const inserted = ann.episodes.flatMap(shared => [...shared.values()]);
+  const waiting = [...ann.waiting.values()];
+  const episodes = [...inserted, ...waiting];
   if (query.vector.length === ann.dimension && query.norm > 0 && episodes.length > 0) {
     try {
       const vector = Array.from(query.vector);
-      const heavy = topEpisodes(episodes.filter(mayOutweighDefault), query, k);
+      const heavy = topEpisodes([...inserted.filter(mayOutweighDefault), ...waiting], query, k);
       let limit = Math.min(Math.max(k * 4, 50), ann.livePoints);
       do {
-        ann.index.setEf(Math.max(limit * 2, 100));
+        ann.index.setEf(Math.max(limit * 2, MIN_EF_SEARCH));
         const { neighbors, distances } = ann.index.searchKnn(vector, limit);
-        const near = neighbors.flatMap(label => ann.episodes[label]).filter(episode => !mayOutweighDefault(episode));
+        const near = neighbors.flatMap(label => [...ann.episodes[label].values()]).filter(episode => !mayOutweighDefault(episode));
         const results = top([...heavy, ...topEpisodes(near, query, k)], k);
         // An unseen memory is no more similar than the last neighbor, and its
         // weight of at most 1 can only lower that.
@@ -552,8 +591,8 @@ function makeAnnIndex(hnsw: HnswModule, nodes: Aggregate[], capacity: number): A
   if (dimension === undefined || others.length > 0) return undefined;
   try {
     const index = new hnsw.HierarchicalNSW('cosine', dimension);
-    index.initIndex(capacity, 16, 200);
-    return { index, episodes: [], labels: new Map(), points: new Map(), livePoints: 0, dimension };
+    index.initIndex(capacity, ANN_LINKS, 200);
+    return { index, episodes: [], labels: new Map(), points: new Map(), waiting: new Map(), livePoints: 0, dimension };
   } catch {
     return undefined;
   }
@@ -577,13 +616,13 @@ function annAdd(ann: AnnIndex, episode: Episode): boolean {
       }
       ann.index.addPoint(Array.from(embedding), label);
       ann.points.set(digest, label);
-      ann.episodes.push([]);
+      ann.episodes.push(new Map());
       ann.livePoints++;
-    } else if (ann.episodes[label].length === 0) {
+    } else if (ann.episodes[label].size === 0) {
       ann.index.unmarkDelete(label);
       ann.livePoints++;
     }
-    ann.episodes[label].push(episode);
+    ann.episodes[label].set(episode.id, episode);
     ann.labels.set(episode.id, label);
     return true;
   } catch {
@@ -593,13 +632,14 @@ function annAdd(ann: AnnIndex, episode: Episode): boolean {
 
 /** Remove an episode. Returns false once the graph is mostly holes or on a native error. */
 function annRemove(ann: AnnIndex, episodeId: string): boolean {
+  ann.waiting.delete(episodeId);
   const label = ann.labels.get(episodeId);
   if (label === undefined) {
     return true;
   }
   ann.labels.delete(episodeId);
-  ann.episodes[label] = ann.episodes[label].filter(({ id }) => id !== episodeId);
-  if (ann.episodes[label].length === 0) {
+  ann.episodes[label].delete(episodeId);
+  if (ann.episodes[label].size === 0) {
     ann.livePoints--;
     try {
       ann.index.markDelete(label);

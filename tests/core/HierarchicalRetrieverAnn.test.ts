@@ -1,5 +1,6 @@
-import { HierarchicalRetriever } from '../../src/core/HierarchicalRetriever.js';
+import { DEFAULT_ANN_THRESHOLD, HierarchicalRetriever } from '../../src/core/HierarchicalRetriever.js';
 import { applyMemoryFeedback } from '../../src/core/MemoryLifecycle.js';
+import { MemoryManager } from '../../src/core/MemoryManager.js';
 import { Chunk } from '../../src/core/types.js';
 import { itWithHnsw } from '../hnsw.js';
 
@@ -176,22 +177,46 @@ describe('HierarchicalRetriever approximate episode index', () => {
     expect(rest).toHaveLength(899);
   }, 20_000);
 
+  itWithHnsw('finds distinct memories among thousands that are nearly the same', async () => {
+    const vectors = generator(13);
+    const template = vectors(48);
+    const variant = () => vectors(48).map((value, i) => template[i] + value * 0.2);
+    const distinct = Array.from({ length: 400 }, (_, i) => vectorChunk(`own${i}`, vectors(48)));
+    const mixed = distinct.flatMap((chunk, i) => [
+      chunk,
+      ...Array.from({ length: 12 }, (_, n) => vectorChunk(`report${i}-${n}`, variant())),
+    ]);
+    const retriever = new HierarchicalRetriever(mixed, { annThreshold: 100 });
+    await retriever.ready();
+    expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
+
+    const missed = distinct.filter(({ id, embedding }) => retriever.flatSearch(embedding, 5).results[0].chunk.id !== id);
+    // The graph is approximate: allow for 1%.
+    expect(missed.length).toBeLessThanOrEqual(4);
+  }, 30_000);
+
   describe('while the graphs are being built', () => {
     const vectors = generator(5);
     const chunks = Array.from({ length: 1000 }, (_, i) => vectorChunk(`b${i}`, vectors(256)));
     const turns = async (count: number) => {
       for (let i = 0; i < count; i++) await new Promise(resolve => setImmediate(resolve));
     };
-
-    itWithHnsw('lets other work run', async () => {
-      const retriever = new HierarchicalRetriever(chunks, { annThreshold: 100 });
+    /** Turns of the event loop until the graphs are finished, with a check in each. */
+    const turnsUntilReady = async (retriever: HierarchicalRetriever, check = () => {}) => {
       let finished = false;
       let count = 0;
       void retriever.ready().then(() => { finished = true; });
       while (!finished) {
+        check();
         await turns(1);
         count++;
       }
+      return count;
+    };
+
+    itWithHnsw('lets other work run', async () => {
+      const retriever = new HierarchicalRetriever(chunks, { annThreshold: 100 });
+      const count = await turnsUntilReady(retriever);
       expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
       expect(retriever.approximateTraceIndexCount()).toBe(1);
       expect(count).toBeGreaterThan(10);
@@ -221,6 +246,55 @@ describe('HierarchicalRetriever approximate episode index', () => {
         expect(best(chunks[i * 40 + 1].embedding).score).toBeLessThan(0.9);
       }
     }, 20_000);
+
+    itWithHnsw('finds a large batch at once, and lets other work run while it is inserted', async () => {
+      const manager = new MemoryManager({ embeddingFunction: async () => vectors(256) });
+      const [first, second] = ['first', 'second'].map(name => manager.createBucket({ name, domain: 'test' }));
+      first.addChunks(Array.from({ length: DEFAULT_ANN_THRESHOLD }, (_, i) => vectorChunk(`old${i}`, vectors(256))));
+      await manager.searchMemory(vectors(256), { mode: 'flat' });
+      const retriever = manager['retriever']!;
+      await retriever.ready();
+      expect(retriever.usesApproximateEpisodeIndex()).toBe(true);
+
+      const batch = Array.from({ length: 1000 }, (_, i) => vectorChunk(`new${i}`, vectors(256)));
+      second.addChunks(batch);
+      expect(retriever.flatSearch(batch[999].embedding, 1).results[0].chunk.id).toBe('new999');
+      expect(await turnsUntilReady(retriever)).toBeGreaterThan(5);
+      expect(manager['retriever']).toBe(retriever);
+      expect(retriever.flatSearch(batch[999].embedding, 1).results[0].chunk.id).toBe('new999');
+      await manager.shutdown();
+    }, 30_000);
+
+    describe('and a batch waits to be inserted', () => {
+      const addBatch = async () => {
+        const retriever = new HierarchicalRetriever(chunks, { annThreshold: 100 });
+        await retriever.ready();
+        const batch = Array.from({ length: 500 }, (_, i) => vectorChunk(`new${i}`, vectors(256), i % 2 ? 1 : 3));
+        batch.forEach(chunk => retriever.addChunk(chunk, true));
+        return { retriever, batch };
+      };
+      const found = (retriever: HierarchicalRetriever, { id, embedding }: Chunk) =>
+        [retriever.flatSearch(embedding, 10), retriever.search(embedding, { finalK: 10 })]
+          .map(({ results }) => results.filter(({ chunk }) => chunk.id === id).length);
+
+      itWithHnsw('returns each memory once, whatever its weight', async () => {
+        const { retriever, batch } = await addBatch();
+        const check = () => {
+          for (const i of [0, 1, 498, 499]) expect(found(retriever, batch[i])).toEqual([1, 1]);
+        };
+        // More than a few turns, so that the memories were waiting at first.
+        expect(await turnsUntilReady(retriever, check)).toBeGreaterThan(5);
+        check();
+      }, 20_000);
+
+      itWithHnsw('does not bring back a memory that is erased meanwhile', async () => {
+        const { retriever, batch } = await addBatch();
+        batch.slice(400).forEach(({ id }) => retriever.removeChunk(id));
+        const check = () => expect(found(retriever, batch[499])).toEqual([0, 0]);
+        expect(await turnsUntilReady(retriever, check)).toBeGreaterThan(5);
+        check();
+      }, 20_000);
+    });
 
     itWithHnsw('stops promptly when it is cancelled', async () => {
       const retriever = new HierarchicalRetriever(chunks, { annThreshold: 100 });

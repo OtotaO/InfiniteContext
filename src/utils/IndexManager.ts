@@ -150,6 +150,9 @@ const HNSW_SPACES = { cosine: 'cosine', dot: 'ip', euclidean: 'l2' } as const;
  * return false on failure and report the reason to the error handler.
  */
 export class IndexManager {
+  /** The last build in progress. */
+  private building: Promise<unknown> = Promise.resolve();
+
   private static instance?: IndexManager;
 
   private constructor() {}
@@ -250,7 +253,8 @@ export class IndexManager {
    */
   public async rebuildIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<boolean> {
     try {
-      await this.writeIndex(chunks, params, outputPath);
+      const snapshot = [...chunks];
+      await this.inOrder(() => this.writeIndex(snapshot, params, outputPath));
       return true;
     } catch (error) {
       this.report('rebuild', error, { outputPath });
@@ -269,13 +273,15 @@ export class IndexManager {
    */
   public async mergeIndices(indexPaths: string[], outputPath: string, params: IndexParams): Promise<boolean> {
     try {
-      const chunks = new Map<string, Chunk>();
-      for (const indexPath of indexPaths) {
-        for (const chunk of (await this.readCompatible(indexPath, params)).chunks) {
-          chunks.set(chunk.id, chunk);
+      await this.inOrder(async () => {
+        const chunks = new Map<string, Chunk>();
+        for (const indexPath of indexPaths) {
+          for (const chunk of (await this.readCompatible(indexPath, params)).chunks) {
+            chunks.set(chunk.id, chunk);
+          }
         }
-      }
-      await this.writeIndex([...chunks.values()], params, outputPath);
+        await this.writeIndex([...chunks.values()], params, outputPath);
+      });
       return true;
     } catch (error) {
       this.report('merge', error, { indexPaths, outputPath });
@@ -298,15 +304,17 @@ export class IndexManager {
       if (!Number.isInteger(numShards) || numShards < 1) {
         throw new Error('numShards must be a positive integer');
       }
-      const { chunks } = await this.readCompatible(indexPath, params);
-      const shardSize = Math.ceil(chunks.length / numShards);
-      for (let shard = 0; shard < numShards; shard++) {
-        await this.writeIndex(
-          chunks.slice(shard * shardSize, (shard + 1) * shardSize),
-          params,
-          path.join(outputDir, `shard-${shard}.${params.type}-index.json`)
-        );
-      }
+      await this.inOrder(async () => {
+        const { chunks } = await this.readCompatible(indexPath, params);
+        const shardSize = Math.ceil(chunks.length / numShards);
+        for (let shard = 0; shard < numShards; shard++) {
+          await this.writeIndex(
+            chunks.slice(shard * shardSize, (shard + 1) * shardSize),
+            params,
+            path.join(outputDir, `shard-${shard}.${params.type}-index.json`)
+          );
+        }
+      });
       return true;
     } catch (error) {
       this.report('split', error, { indexPath, outputDir, numShards });
@@ -396,6 +404,16 @@ export class IndexManager {
       chunk: artifact.chunks[label],
       score: scoreFromDistance(metric, distances[i]),
     }));
+  }
+
+  /**
+   * Run builds one after another, including what they read, so that the last call
+   * wins and no build removes the graph of another.
+   */
+  private inOrder<T>(build: () => Promise<T>): Promise<T> {
+    const result = this.building.then(build);
+    this.building = result.catch(() => {});
+    return result;
   }
 
   private async writeIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<void> {

@@ -29,6 +29,10 @@ const FIRST_PERSON = new RegExp(`${WORD_START}(I|my)(?![\\p{L}\\p{N}\\p{M}_])`, 
 const QUOTED = new RegExp([
   // Not the inches in 27".
   '(?<![\\p{L}\\p{N}])"[^"]*',
+  // German and Polish quotations open low, and “ closes them.
+  '„[^“”"]*“?',
+  // Not the arrows of "Settings » Privacy".
+  '»(?=\\S)[^«»]*(?<=\\S)«',
   '“[^“”]*',
   '«[^«»]*',
   // An apostrophe inside a word closes nothing.
@@ -87,7 +91,7 @@ export function userSentences(text: string): string[] {
   const marked = normalizeApostrophes(text)
     .replace(QUOTED, quotation => quotation.replace(FIRST_PERSON, `${QUOTED_MARK}$1`))
     // A colon also introduces the next line, unless that is a list ("About me:").
-    .replace(/:\s*\n\s*(?![\s\d*•-])/g, ': ');
+    .replace(/:[^\S\n]*\n\s*(?![\s\d*•-])/g, ': ');
   return splitSentences(marked);
 }
 

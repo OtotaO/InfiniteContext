@@ -15,7 +15,7 @@ import {
 import { errorHandler } from '../../src/utils/ErrorHandler.js';
 import { calculateChunkHash, matchesHash, verifyChunk } from '../../src/utils/IntegrityVerifier.js';
 import { deleteChunkMarker, redactChunk } from '../../src/utils/MemorySafety.js';
-import { FakeProvider } from '../core/helpers.js';
+import { FakeProvider, filesContaining } from '../core/helpers.js';
 
 let dir: string;
 let manager: MemoryManager;
@@ -460,6 +460,51 @@ describe('import', () => {
     expect(result).toMatchObject({ succeeded: 1, skipped: 1, chunks: [{ id: 'b' }] });
     expect(embed).not.toHaveBeenCalled();
     expect(manager.getAllChunks()).toHaveLength(1);
+  });
+
+  describe('of stored prompts', () => {
+    const prompt = (id: string, category: string, trace: string, inferred?: string[]) => chunk(id, `content of ${id}`, {
+      userId: 'u1', bucketName: trace, bucketId: 'gone', memoryHierarchy: { domain: 'notes', category, trace },
+      extractedMemory: { category, memoryTrace: trace }, categorization: { inferred },
+    });
+
+    it('files them under their category and trace again', async () => {
+      const garden = manager.createBucket({ name: 'garden', domain: 'notes' });
+      await importInto(await write([
+        prompt('a', 'meetings', 'launch', []), prompt('b', 'meetings', 'monday-sync', ['trace']), prompt('c', 'garden', 'roses', []),
+      ]));
+      const [launch, sync, roses] = ['a', 'b', 'c'].map(id => manager.findChunk(id)!.bucket);
+      const meetings = manager.getBucket(launch.getParentId()!)!;
+      expect([meetings, launch, sync, roses].map(bucket => [bucket.getName(), bucket.isTrace(), bucket.hasDerivedName()])).toEqual([
+        ['meetings', false, false], ['launch', true, false], ['monday-sync', true, true], ['roses', true, false],
+      ]);
+      expect(sync.getParentId()).toBe(meetings.getId());
+      expect(roses.getParentId()).toBe(garden.getId());
+      expect(manager.deleteMemories({ bucket: 'meetings' }).changed).toBe(2);
+    });
+
+    it('erases labels that may come from their content, even while their storage is offline', async () => {
+      const remote = new FakeProvider('remote');
+      await manager.attachStorageProvider(remote);
+      await importInto(await write([prompt('a', 'zebulon', 'zebulon-alpha')]), { preferredTier: StorageTier.CLOUD });
+      await manager.shutdown();
+
+      manager = await openStore('store');
+      expect(manager.deleteMemories({ userId: 'u1' }).changed).toBe(1);
+      await manager.attachStorageProvider(remote);
+      await manager.flush();
+      expect(remote.contents()).not.toContain('zebulon');
+      expect(await fs.readFile(path.join(dir, 'store', 'manifest.json'), 'utf-8')).not.toContain('zebulon');
+    });
+
+    it.each([['before', 0], ['after', 1]])('does not keep the words of an erased one that comes %s another in its bucket', async (_case, index) => {
+      const chunks = [prompt('b', 'garden', 'zebulon-alpha', ['trace'])];
+      chunks.splice(index, 0, redactChunk(prompt('a', 'garden', 'zebulon-alpha', ['trace'])));
+      expect((await importInto(await write(chunks))).succeeded).toBe(2);
+      manager.deleteMemories({ userId: 'u1' });
+      await manager.flush();
+      expect(await filesContaining(path.join(dir, 'store'), 'zebulon')).toEqual([]);
+    });
   });
 
   it('puts chunks into the requested bucket, or back into the one they came from', async () => {

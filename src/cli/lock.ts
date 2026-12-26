@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { promises as fs } from 'fs';
+import { constants, promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { ensurePrivateDir, isNotFound, PRIVATE_FILE_MODE, removeFile } from '../utils/FileUtils.js';
@@ -61,12 +61,22 @@ async function acquire(directory: string, lockPath: string, own: Owner, deadline
 
 /** Create the lock. False if there is one already. */
 async function create(lockPath: string, owner: Owner): Promise<boolean> {
+  // Written elsewhere and then linked, so that a lock is never there without its owner.
+  const complete = `${lockPath}.${owner.id}`;
   try {
-    await fs.writeFile(lockPath, JSON.stringify(owner), { flag: 'wx', mode: PRIVATE_FILE_MODE });
+    await fs.writeFile(complete, JSON.stringify(owner), { mode: PRIVATE_FILE_MODE });
+    try {
+      await fs.link(complete, lockPath);
+    } catch (error) {
+      if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      await fs.copyFile(complete, lockPath, constants.COPYFILE_EXCL);
+    }
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
     throw error;
+  } finally {
+    await removeFile(complete);
   }
 }
 

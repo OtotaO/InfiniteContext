@@ -5,6 +5,7 @@ import { MemoryManager } from '../../src/core/MemoryManager.js';
 import { Chunk, RetentionPolicy, StorageTier } from '../../src/core/types.js';
 import { LocalStorageProvider } from '../../src/providers/LocalStorageProvider.js';
 import * as files from '../../src/utils/FileUtils.js';
+import { deleteChunkMarker } from '../../src/utils/MemorySafety.js';
 import { createManager, embedWords, FakeProvider, filesContaining, open, remember, withTempDir } from './helpers.js';
 
 const { CLOUD } = StorageTier;
@@ -12,6 +13,17 @@ const HELD = { retentionPolicy: RetentionPolicy.LEGAL_HOLD };
 const manifestPath = (dir: string) => path.join(dir, 'manifest.json');
 const readManifest = async (dir: string) => JSON.parse(await fs.readFile(manifestPath(dir), 'utf8'));
 const texts = (manager: MemoryManager) => manager.getAllChunks().map(({ content }) => content);
+const failManifest = () => {
+  const original = files.writeFileAtomic;
+  return jest.spyOn(files, 'writeFileAtomic').mockImplementation((file, ...rest) =>
+    (file.endsWith('manifest.json') ? Promise.reject(new Error('disk full')) : original(file, ...rest)));
+};
+/** Attach a bucket built outside the store, with the chunk in a sub-bucket. */
+const attachCopy = (bucket: Bucket, copy: Chunk) => {
+  const imported = new Bucket({ id: `import-${copy.id}`, name: 'import', domain: 'general' });
+  imported.addSubBucket({ name: 'nested', domain: 'general' }).addChunk(copy);
+  bucket.addExistingSubBucket(imported);
+};
 
 // Background failures are also logged; here they are provoked on purpose.
 beforeEach(() => { jest.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -78,6 +90,7 @@ describe('erased content does not come back', () => {
     ['updateChunk', (_manager, bucket, copy) => bucket.updateChunk(copy)],
     ['addChunk', (_manager, bucket, copy) => bucket.addChunk(copy)],
     ['addChunk on another bucket', (manager, _bucket, copy) => manager.createBucket({ name: 'other', domain: 'x' }).addChunk(copy)],
+    ['addExistingSubBucket', (_manager, bucket, copy) => attachCopy(bucket, copy)],
     ['storeChunk', (manager, _bucket, copy) => manager.storeChunk(copy)],
     ['addAndStoreChunk', (manager, bucket, copy) => manager.addAndStoreChunk(bucket, copy)],
   ];
@@ -88,6 +101,27 @@ describe('erased content does not come back', () => {
     const { bucket, chunk } = manager.findChunk(id)!;
     manager.deleteMemories({});
     await expect((async () => attempt(manager, bucket, chunk))()).rejects.toThrow(/has been erased/);
+    await manager.shutdown();
+    expect(await filesContaining(dir, 'secret')).toEqual([]);
+  }));
+
+  it('as new text for its marker', () => withTempDir(async dir => {
+    const manager = await open(dir);
+    const { id } = await remember(manager, 'alpha');
+    manager.redactMemories({});
+    const { bucket, chunk } = manager.findChunk(id)!;
+    expect(() => bucket.updateChunk({ ...chunk, content: 'alpha secret' })).toThrow(/has been erased/);
+    await manager.shutdown();
+    expect(await filesContaining(dir, 'secret')).toEqual([]);
+  }));
+
+  it.each(attempts)('with a marker that has text of its own, through %s', (_name, attempt) => withTempDir(async dir => {
+    const manager = await open(dir);
+    const { id } = await remember(manager, 'alpha');
+    manager.redactMemories({});
+    const { bucket, chunk } = manager.findChunk(id)!;
+    await attempt(manager, bucket, { ...chunk, summaries: [{ level: 1, content: 'alpha secret', concepts: [] }] });
+    await attempt(manager, bucket, { ...chunk, id: 'new', content: chunk.content, summaries: [{ level: 1, content: 'beta secret', concepts: [] }] });
     await manager.shutdown();
     expect(await filesContaining(dir, 'secret')).toEqual([]);
   }));
@@ -107,6 +141,20 @@ describe('erased content does not come back', () => {
     await second.attachStorageProvider(cloud);
     await second.shutdown();
     expect(cloud.contents()).not.toContain('secret');
+    expect(await filesContaining(dir, 'secret')).toEqual([]);
+  }));
+
+  it('through a copy added before the store was opened', () => withTempDir(async dir => {
+    const first = await open(dir);
+    const chunk = await remember(first, 'alpha secret');
+    first.deleteMemories({});
+    await first.shutdown();
+
+    const early = createManager(dir);
+    early.createBucket({ name: 'seed', domain: 'general' }).addChunks([chunk, await early.createChunk('beta', {})]);
+    await early.initialize();
+    expect(texts(early)).toEqual(['beta']);
+    await early.shutdown();
     expect(await filesContaining(dir, 'secret')).toEqual([]);
   }));
 
@@ -133,6 +181,7 @@ describe('legal hold', () => {
     ['updateChunk', (_manager, bucket, next) => bucket.updateChunk(next)],
     ['addChunk', (_manager, bucket, next) => bucket.addChunk(next)],
     ['addChunk on another bucket', (manager, _bucket, next) => manager.createBucket({ name: 'other', domain: 'x' }).addChunk(next)],
+    ['addExistingSubBucket', (_manager, bucket, next) => attachCopy(bucket, next)],
     ['storeChunk', (manager, _bucket, next) => manager.storeChunk(next)],
     ['addAndStoreChunk', (manager, bucket, next) => manager.addAndStoreChunk(bucket, next)],
   ];
@@ -147,6 +196,21 @@ describe('legal hold', () => {
     expect(manager.findChunk(chunk.id)!.chunk.content).toBe('alpha evidence');
     expect(await filesContaining(path.join(dir, 'storage'), 'alpha evidence')).toHaveLength(1);
     await manager.shutdown();
+  }));
+
+  it('keeps the content from being replaced by a copy added before the store was opened', () => withTempDir(async dir => {
+    const first = await open(dir);
+    const chunk = await remember(first, 'alpha evidence', HELD);
+    await first.shutdown();
+
+    const early = createManager(dir);
+    const metadata = { ...chunk.metadata, retentionPolicy: RetentionPolicy.STANDARD };
+    early.createBucket({ name: 'seed', domain: 'general' }).addChunk({ ...chunk, content: 'beta', metadata });
+    await early.initialize();
+    expect(texts(early)).toEqual(['alpha evidence']);
+    expect(early.deleteMemories({})).toEqual({ matched: 1, changed: 0, held: 1 });
+    await early.shutdown();
+    expect(await filesContaining(path.join(dir, 'storage'), 'alpha evidence')).toHaveLength(1);
   }));
 
   it('lets metadata change, the hold included', () => withTempDir(async dir => {
@@ -175,6 +239,19 @@ describe('legal hold', () => {
     expect(manager.upsertProfileMemory({ ...fact, tags: ['checked'] }).tags).toEqual(['checked']);
   });
 
+  it('keeps a profile fact from being replaced by one given before the store was opened', () => withTempDir(async dir => {
+    const fact = { id: 'f1', userId: 'u1', domain: 'home', key: 'city', tags: [] };
+    const first = await open(dir);
+    first.upsertProfileMemory({ ...fact, value: 'Oslo', ...HELD });
+    await first.shutdown();
+
+    const early = createManager(dir);
+    early.upsertProfileMemory({ ...fact, value: 'Bergen' });
+    await early.initialize();
+    expect(early.listMemories().profileMemories).toMatchObject([{ value: 'Oslo', ...HELD }]);
+    await early.shutdown();
+  }));
+
   it('is assumed for a chunk about which an older version recorded nothing', () => withTempDir(async dir => {
     const cloud = new FakeProvider();
     const first = await open(dir, cloud);
@@ -195,13 +272,159 @@ describe('legal hold', () => {
   }));
 });
 
-describe('the manifest is written before anything it replaces is erased', () => {
-  const failManifest = () => {
-    const original = files.writeFileAtomic;
-    return jest.spyOn(files, 'writeFileAtomic').mockImplementation((file, ...rest) =>
-      (file.endsWith('manifest.json') ? Promise.reject(new Error('disk full')) : original(file, ...rest)));
+describe('erasing', () => {
+  const rememberInCloud = async (dir: string, cloud: FakeProvider, content: string, metadata: Partial<Chunk['metadata']>) => {
+    const manager = await open(dir, cloud);
+    await remember(manager, content, metadata, { tier: CLOUD });
+    await manager.shutdown();
   };
 
+  it('finds a memory by any of its tags while its provider is absent', () => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    await rememberInCloud(dir, cloud, 'alpha secret', {
+      tags: ['medical', 'mine'], extractedMemory: { category: 'medical', memoryTrace: 'checkup' },
+    });
+    const manager = await open(dir);
+    expect(manager.deleteMemories({ tags: ['medical'] })).toEqual({ matched: 1, changed: 1 });
+    await manager.attachStorageProvider(cloud);
+    await manager.flush();
+    expect(manager.listMemories({ includeDeleted: true }).chunks.map(({ metadata }) => metadata.tags)).toEqual([['mine']]);
+    expect(cloud.contents()).not.toMatch(/secret|medical|checkup/);
+    await manager.shutdown();
+    expect(await filesContaining(dir, 'medical')).toEqual([]);
+  }));
+
+  it('reports a memory that may match, but of which an older version recorded nothing', () => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    await rememberInCloud(dir, cloud, 'alpha', { userId: 'u1' });
+    const manifest = await readManifest(dir);
+    delete manifest.chunks[0].metadata;
+    await fs.writeFile(manifestPath(dir), JSON.stringify(manifest));
+
+    const manager = await open(dir);
+    expect(manager.deleteMemories({ userId: 'u1' })).toEqual({ matched: 1, changed: 0, held: 1 });
+    // It could belong to anyone, so not even the override erases it.
+    expect(manager.deleteMemories({ userId: 'u2' }, undefined, { overrideLegalHold: true })).toEqual({ matched: 1, changed: 0, held: 1 });
+    await manager.attachStorageProvider(cloud);
+    expect(texts(manager)).toEqual(['alpha']);
+    await manager.shutdown();
+  }));
+
+  it('reports such a memory also when it is in no bucket', () => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    const first = await open(dir, cloud);
+    await first.storeChunk(await first.createChunk('alpha', { userId: 'u1' }), CLOUD);
+    await first.shutdown();
+    const manifest = await readManifest(dir);
+    delete manifest.chunks[0].metadata;
+    await fs.writeFile(manifestPath(dir), JSON.stringify(manifest));
+
+    const second = await open(dir);
+    expect(second.deleteMemories({ userId: 'u1' })).toEqual({ matched: 1, changed: 0, held: 1 });
+    await second.shutdown();
+  }));
+
+  it('is recorded for a redacted memory that is being stored for the first time', () => withTempDir(async dir => {
+    const first = await open(dir);
+    first.createBucket({ name: 'notes', domain: 'general' }).addChunk(await first.createChunk('alpha', {}));
+    first.redactMemories({});
+    const original = LocalStorageProvider.prototype.store;
+    jest.spyOn(LocalStorageProvider.prototype, 'store').mockImplementationOnce(function (this: LocalStorageProvider, ...args) {
+      expect(first.deleteMemories({}).changed).toBe(1);
+      return original.apply(this, args);
+    });
+    await first.flush();
+    await first.shutdown();
+
+    const second = await open(dir);
+    expect(second.listMemories().chunks).toEqual([]);
+    expect(second.listMemories({ includeDeleted: true }).chunks).toHaveLength(1);
+    await second.shutdown();
+  }));
+
+  describe('takes the bucket name inferred from a memory with it', () => {
+    const labels = { extractedMemory: { category: 'secret-plans', memoryTrace: 'trip' } };
+    const inferred = { name: 'secret-plans', domain: 'general', nameIsDerived: true };
+
+    it('when the sub-bucket with the memory was moved out before', () => withTempDir(async dir => {
+      const manager = await open(dir);
+      const archive = manager.createBucket({ name: 'archive', domain: 'general' });
+      const trip = manager.createBucket(inferred).addSubBucket({ name: 'trip', domain: 'general', nameIsDerived: true });
+      await remember(manager, 'alpha', labels, { bucket: trip });
+      archive.addExistingSubBucket(trip);
+      manager.deleteMemories({});
+      await manager.shutdown();
+      expect(await filesContaining(dir, 'secret-plans')).toEqual([]);
+    }));
+
+    it('also from the marker of an erased memory that was moved to another bucket', () => withTempDir(async dir => {
+      const manager = await open(dir);
+      const bucket = manager.createBucket(inferred);
+      const { id } = await remember(manager, 'alpha', { userId: 'u1', ...labels }, { bucket });
+      await remember(manager, 'beta', { userId: 'u2', ...labels }, { bucket });
+      manager.deleteMemories({ userId: 'u1' });
+      await manager.flush();
+      manager.createBucket({ name: 'other', domain: 'general' }).addChunk(manager.findChunk(id)!.chunk);
+      manager.deleteMemories({ userId: 'u2' });
+      await manager.shutdown();
+      expect(await filesContaining(dir, 'secret-plans')).toEqual([]);
+    }));
+
+    it('also when a copy taken before is stored for another memory in the bucket', () => withTempDir(async dir => {
+      const manager = await open(dir);
+      const bucket = manager.createBucket(inferred);
+      await remember(manager, 'alpha', { userId: 'u1', ...labels }, { bucket });
+      const copy = await remember(manager, 'beta', { userId: 'u2' }, { bucket });
+      manager.deleteMemories({ userId: 'u1' });
+      await manager.flush();
+      await manager.storeChunk({ ...copy, content: 'gamma', summaries: [] });
+      await manager.flush();
+      expect(await filesContaining(dir, 'secret-plans')).toEqual([]);
+      expect(texts(manager)).toContain('gamma');
+      await manager.shutdown();
+    }));
+
+    it.each<[string, (manager: MemoryManager, bucket: Bucket, marker: Chunk) => unknown]>([
+      ['updateChunk', (_manager, bucket, marker) => bucket.updateChunk(marker)],
+      ['addChunk', (_manager, bucket, marker) => bucket.addChunk(marker)],
+      ['addAndStoreChunk', (manager, bucket, marker) => manager.addAndStoreChunk(bucket, marker)],
+      ['storeChunk', (manager, _bucket, marker) => manager.storeChunk(marker)],
+    ])('when %s puts the marker of a copy in its place', (_name, replace) => withTempDir(async dir => {
+      const manager = await open(dir);
+      const bucket = manager.createBucket(inferred);
+      const chunk = await remember(manager, 'alpha', { userId: 'u1', ...labels }, { bucket });
+      const other = await remember(manager, 'beta', { userId: 'u2' }, { bucket });
+      const marker = deleteChunkMarker(other);
+      await replace(manager, bucket, marker);
+      expect(bucket.getName()).toBe('secret-plans');
+      await replace(manager, bucket, deleteChunkMarker(chunk));
+      // Taken before the bucket was renamed.
+      await replace(manager, bucket, marker);
+      await manager.shutdown();
+      expect(await filesContaining(dir, 'secret-plans')).toEqual([]);
+    }));
+
+    it.each(['marker', 'copy'])('when a %s is stored for it while it is not loaded', what => withTempDir(async dir => {
+      const cloud = new FakeProvider();
+      const first = await open(dir, cloud);
+      const [from, to] = [inferred, { name: 'other', domain: 'general' }].map(config => first.createBucket(config));
+      const chunk = await remember(first, 'alpha', { userId: 'u1', ...labels }, { bucket: from, tier: CLOUD });
+      await remember(first, 'beta', { userId: 'u2' }, { bucket: from });
+      await first.shutdown();
+
+      const second = await open(dir);
+      if (what === 'marker') await second.addAndStoreChunk(second.getBucket(from.getId())!, deleteChunkMarker(chunk));
+      else await second.addAndStoreChunk(second.getBucket(to.getId())!, chunk);
+      second.deleteMemories({ userId: 'u1' });
+      await second.attachStorageProvider(cloud);
+      await second.shutdown();
+      expect(await filesContaining(dir, 'secret-plans')).toEqual([]);
+      expect(cloud.contents()).toBe('');
+    }));
+  });
+});
+
+describe('the manifest is written before anything it replaces is erased', () => {
   it('keeps the old copy of a chunk whose move could not be recorded', () => withTempDir(async dir => {
     const cloud = new FakeProvider();
     const first = await open(dir, cloud);
@@ -215,6 +438,44 @@ describe('the manifest is written before anything it replaces is erased', () => 
     const second = await open(dir, cloud);
     expect(texts(second)).toEqual(['alpha']);
     await second.shutdown();
+  }));
+
+  it('keeps a chunk that was in its bucket before a store that could not be recorded', () => withTempDir(async dir => {
+    const first = await open(dir);
+    const bucket = first.createBucket({ name: 'notes', domain: 'general' });
+    const chunk = await first.createChunk('alpha', {});
+    bucket.addChunk(chunk);
+    failManifest();
+    await expect(first.addAndStoreChunk(bucket, chunk)).rejects.toThrow(/disk full/);
+    expect(texts(first)).toEqual(['alpha']);
+    jest.restoreAllMocks();
+    await first.shutdown();
+
+    const second = await open(dir);
+    expect(texts(second)).toEqual(['alpha']);
+    await second.shutdown();
+  }));
+
+  it('keeps a stored chunk when an overlapping store of it could not be recorded', () => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    const manager = await open(dir, cloud);
+    const bucket = manager.createBucket({ name: 'notes', domain: 'general' });
+    const chunk = await manager.createChunk('alpha', {});
+    const confirmed = manager.addAndStoreChunk(bucket, chunk, CLOUD);
+    const overlapping = manager.addAndStoreChunk(bucket, chunk, CLOUD);
+    cloud.beforeWrite = async () => {
+      cloud.beforeWrite = async () => {
+        await confirmed;
+        failManifest();
+      };
+    };
+    await expect(overlapping).rejects.toThrow(/disk full/);
+    jest.restoreAllMocks();
+    await manager.shutdown();
+
+    const later = await open(dir, cloud);
+    expect(texts(later)).toEqual(['alpha']);
+    await later.shutdown();
   }));
 
   it('opens an existing store even if it cannot be written yet', () => withTempDir(async dir => {
@@ -307,6 +568,21 @@ describe('storing an edited chunk', () => {
     expect(await filesContaining(dir, 'alpha')).toEqual([]);
   }));
 
+  it('makes it readable at once when the original is out of reach', () => withTempDir(async dir => {
+    const cloud = new FakeProvider();
+    const first = await open(dir, cloud);
+    const chunk = await remember(first, 'alpha', {}, { tier: CLOUD });
+    await first.shutdown();
+
+    const second = await open(dir);
+    await second.storeChunk({ ...chunk, content: 'beta', summaries: [] });
+    expect(second.getUnhealthyChunks()).toEqual([]);
+    expect(texts(second)).toEqual(['beta']);
+    await second.attachStorageProvider(cloud);
+    await second.shutdown();
+    expect(cloud.contents()).not.toContain('alpha');
+  }));
+
   it('restores the original when a failed update arrived all the same', () => withTempDir(async dir => {
     const cloud = new FakeProvider();
     const first = await open(dir, cloud);
@@ -341,6 +617,47 @@ describe('the bucket tree', () => {
     const second = await open(dir);
     expect(second.findChunk(second.getAllChunks()[0].id)!.bucket.getParentId()).toBe(a.getId());
     await second.shutdown();
+  }));
+
+  it.each([
+    ['a chunk on hold', true, HELD, 'alpha'],
+    ['a chunk that was to be edited', true, {}, 'beta'],
+    ['a chunk that is not loaded', false, {}, 'beta'],
+  ])('keeps %s as it was when its new bucket is removed meanwhile', (_name, loaded, metadata, content) =>
+    withTempDir(async dir => {
+      const cloud = new FakeProvider();
+      const first = await open(dir, cloud);
+      const [from, to] = ['from', 'to'].map(name => first.createBucket({ name, domain: 'general' }));
+      const chunk = await remember(first, 'alpha', metadata, { bucket: from, tier: CLOUD });
+      await first.shutdown();
+
+      const second = await open(dir, ...(loaded ? [cloud] : []));
+      const moving = second.addAndStoreChunk(second.getBucket(to.getId())!, { ...chunk, content });
+      second.removeBucket(to.getId());
+      await expect(moving).rejects.toThrow(/was removed while/);
+      if (!loaded) {
+        expect(second.getUnhealthyChunks().map(({ id }) => id)).toEqual([chunk.id]);
+        await second.attachStorageProvider(cloud);
+      }
+      expect(second.findChunk(chunk.id)).toMatchObject({ bucket: second.getBucket(from.getId()), chunk: { content: 'alpha' } });
+      await second.shutdown();
+
+      const third = await open(dir, cloud);
+      expect(third.findChunk(chunk.id)).toMatchObject({ chunk: { content: 'alpha', metadata: { bucketName: 'from' } } });
+      await third.shutdown();
+    }));
+
+  it('does not let a bucket leave its store, where erasures would no longer reach it', () => withTempDir(async dir => {
+    const manager = await open(dir);
+    const chunk = await remember(manager, 'alpha');
+    const { bucket } = manager.findChunk(chunk.id)!;
+    for (const outside of [new Bucket({ id: 'x', name: 'x', domain: 'x' }), new MemoryManager().createBucket({ name: 'x', domain: 'x' })]) {
+      expect(() => outside.addExistingSubBucket(bucket)).toThrow(/belongs to a memory store/);
+      expect(outside.getSubBuckets().size).toBe(0);
+    }
+    manager.deleteMemories({});
+    await manager.shutdown();
+    expect(await filesContaining(dir, 'alpha')).toEqual([]);
   }));
 
   it('refuses an ID that is in use, instead of hiding what is stored under it', () => withTempDir(async dir => {
@@ -412,6 +729,25 @@ describe('opening and closing', () => {
     expect(() => manager.createBucket({ name: 'notes', domain: 'general' })).toThrow(/shut down/);
     await expect(manager.initialize()).rejects.toThrow(/shut down/);
     expect(await manager.getStorageProvider('local')!.isConnected()).toBe(false);
+  }));
+
+  it('finishes what was begun before shutdown(), and refuses later changes to a bucket', () => withTempDir(async dir => {
+    const first = await open(dir);
+    const chunk = await remember(first, 'alpha');
+    const added = await first.createChunk('gamma', {});
+    const { bucket } = first.findChunk(chunk.id)!;
+    const storing = first.storeChunk({ ...chunk, content: 'beta', summaries: [] });
+    await Promise.all([storing, first.shutdown()]);
+    for (const change of [
+      () => bucket.addChunk(added),
+      () => bucket.removeChunk(chunk.id),
+      () => bucket.rename('later'),
+      () => bucket.addSubBucket({ name: 'sub', domain: 'general' }),
+    ]) expect(change).toThrow(/shut down/);
+
+    const second = await open(dir);
+    expect(texts(second)).toEqual(['beta']);
+    await second.shutdown();
   }));
 
   it('restores a chunk whose bucket an older version forgot, but not one it had removed', () => withTempDir(async dir => {

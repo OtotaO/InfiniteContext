@@ -80,6 +80,8 @@ describe('parseNegation', () => {
     ['desserts without nuts, eggs, or dairy', 'desserts', ['nuts', 'eggs', 'dairy']],
     ['notes (excluding drafts)', 'notes', ['drafts']],
     ['everything except Java', 'everything', ['Java']],
+    ['hotels not near the airport', 'hotels', ['airport']],
+    ["hotels that aren't near the airport", 'hotels that', ['airport']],
   ])('parses "%s"', (query, positive, negatedPhrases) => {
     expect(parseNegation(query)).toEqual({ positive, negatedPhrases, hasNegation: true });
   });

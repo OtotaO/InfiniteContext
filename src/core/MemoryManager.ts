@@ -44,7 +44,7 @@ import { canonicalize, GovernanceReceipt, hashContent, ReceiptAffectedRecord } f
 import { LocalStorageProvider } from '../providers/LocalStorageProvider.js';
 import { StorageProvider } from '../providers/StorageProvider.js';
 import { SummarizationEngine } from '../summarization/SummarizationEngine.js';
-import { ensurePrivateDir, pathExists } from '../utils/FileUtils.js';
+import { ensurePrivateDir, isInside, pathExists } from '../utils/FileUtils.js';
 import { forEachConcurrent } from '../utils/Concurrency.js';
 import { integrityVerifier } from '../utils/IntegrityVerifier.js';
 import {
@@ -68,8 +68,10 @@ import {
   sanitizeChunkForExport,
   sanitizeProfileMemoryForExport,
   sanitizeUserProfileForExport,
+  scopingMetadata,
   tombstoneMetadata,
   userProfileMatchesQuery,
+  withoutErasedContent,
 } from '../utils/MemorySafety.js';
 
 const LOCAL_PROVIDER_ID = 'local';
@@ -222,7 +224,8 @@ export class MemoryManager {
         await this.manifest.save();
       }
       // An existing store is open even if this cannot be written yet: flush() tells.
-      if (hadUnsavedState || this.pendingErasures.size > 0 || this.staleBlobs.size > 0) this.changed();
+      const unused = this.neutralizeUnusedNames();
+      if (unused || hadUnsavedState || this.pendingErasures.size > 0 || this.staleBlobs.size > 0) this.changed();
     } catch (error) {
       this.state = 'new';
       await this.disconnectOwnedProviders();
@@ -421,7 +424,7 @@ export class MemoryManager {
       return;
     }
     this.records.set(written.id, { location });
-    if (isTombstone(current) && !isTombstone(written)) this.queueOverwrite(current);
+    if (isTombstone(current)) this.queueOverwrite(current);
   }
 
   /** Replace a record's stored content, queueing the old copy for removal if it stays behind. */
@@ -460,7 +463,11 @@ export class MemoryManager {
   }
 
   private queueBlobRemoval(location: ChunkLocation): void {
-    this.pendingErasures.set(`${location.providerId}/${location.key}`, { kind: 'remove', location });
+    this.pendingErasures.set(removalKey(location), { kind: 'remove', location });
+  }
+
+  private cancelBlobRemoval(location: ChunkLocation): void {
+    this.pendingErasures.delete(removalKey(location));
   }
 
   private queueOverwrite(tombstone: Chunk): void {
@@ -699,6 +706,7 @@ export class MemoryManager {
 
   /** Called by every bucket: keeps the retriever and stored content in step with it. */
   private readonly onBucketChange = (event: BucketChangeEvent): void => {
+    if (this.state === 'closed' && !this.placing) throw new Error('MemoryManager has been shut down');
     switch (event.type) {
       case 'check':
         for (const bucket of event.buckets) {
@@ -717,6 +725,10 @@ export class MemoryManager {
         } else {
           this.staleBlobs.add(event.chunk.id);
         }
+        // A marker took the place of a chunk, e.g. an imported one.
+        if (event.previous && isTombstone(event.chunk)) {
+          this.neutralizeDerivedNames(new Map([[this.owners.get(event.chunk.id)!, [event.previous]]]));
+        }
         break;
       case 'remove':
         this.chunksRemoved(event.chunks, event.bucketIds ?? [], event.keepStored);
@@ -727,6 +739,7 @@ export class MemoryManager {
           this.rootBuckets.delete(bucket.getId());
           this.chunksAdded(bucket.liveChunks(false));
         }
+        if (event.from) this.neutralizeDerivedNames(new Map([[event.from, this.labelsIn(event.added)]]));
         break;
       case 'feedback':
         break;
@@ -751,12 +764,25 @@ export class MemoryManager {
       if (!bucket || previous === bucket) continue;
       // First, so that the chunk does not count as content of the bucket it leaves.
       const record = this.records.get(chunk.id);
+      const left = previous ? undefined : this.buckets.get(record?.bucketId ?? '');
       if (record) record.bucketId = bucket.getId();
       previous?.detachChunk(chunk.id, false);
       this.owners.set(chunk.id, bucket);
-      if (!this.placing) this.staleBlobs.add(chunk.id);
+      // A bucket does not see a chunk go that was not loaded.
+      if (left && left !== bucket) this.neutralizeDerivedNames(new Map([[left, [undefined]]]));
+      if (this.placing) continue;
+      if (record && isTombstone(chunk)) this.queueOverwrite(chunk);
+      else this.staleBlobs.add(chunk.id);
     }
-    this.updateRetriever(retriever => chunks.every(chunk => retriever.addChunk(chunk)));
+    this.updateRetriever(retriever => chunks.every(chunk => retriever.addChunk(chunk, chunks.length > 10)));
+  }
+
+  private labelsIn(buckets: Bucket[]): LostLabels {
+    const ids = new Set(buckets.map(bucket => bucket.getId()));
+    return [
+      ...buckets.flatMap(bucket => bucket.liveChunks(false)).map(({ metadata }) => metadata),
+      ...this.unloadedRecords().filter(([, { bucketId }]) => ids.has(bucketId ?? '')).map(() => undefined),
+    ];
   }
 
   private chunksRemoved(chunks: Chunk[], bucketIds: string[], keepStored?: boolean): void {
@@ -782,9 +808,14 @@ export class MemoryManager {
 
   /** Add a chunk that comes from storage, or is in it already, to its bucket. */
   private placeStored(bucket: Bucket | undefined, chunk: Chunk): void {
+    this.whilePlacing(() => bucket?.addChunk(chunk));
+  }
+
+  /** Bring a bucket in line with storage. Works while closing, when callers can no longer change buckets. */
+  private whilePlacing(apply: () => void): void {
     this.placing = true;
     try {
-      bucket?.addChunk(chunk);
+      apply();
     } finally {
       this.placing = false;
     }
@@ -860,8 +891,9 @@ export class MemoryManager {
     if (!options?.profileId && !options?.userId) {
       throw new Error('deleteUserProfileMemory requires a profileId or a userId');
     }
-    for (const key of ['profileId', 'userId'] as const) {
-      if (key in options && !options[key]) throw new Error(`"${key}" is empty; omit it to leave it unconstrained`);
+    for (const [key, value] of Object.entries(options)) {
+      if (key !== 'profileId' && key !== 'userId') throw new Error(`Unknown option "${key}"`);
+      if (!value) throw new Error(`"${key}" is empty; omit it to leave it unconstrained`);
     }
 
     const removed = Array.from(this.profiles.profiles.values()).filter(profile =>
@@ -1093,28 +1125,41 @@ export class MemoryManager {
       throw new Error(`Bucket ${bucket.getId()} does not belong to this memory store`);
     }
     const prepared = bucket.prepareChunk(chunk);
-    const isNew = !this.records.has(chunk.id);
 
-    await this.withKnownChunk(chunk.id, async () => {
+    // What this call added, to take out again if it cannot be recorded.
+    const added = await this.withKnownChunk(chunk.id, async () => {
+      const previous = this.records.get(chunk.id);
+      const isNew = !previous && !this.owners.has(chunk.id);
       const location = await this.writeChunk(prepared, preferredTier);
       if (this.buckets.get(bucket.getId()) !== bucket) {
-        this.records.delete(chunk.id);
-        this.queueBlobRemoval(location);
+        if (isNew) {
+          this.records.delete(chunk.id);
+          this.queueBlobRemoval(location);
+        } else if (previous && !this.owners.has(chunk.id) && !sameLocation(previous.location, location)) {
+          // It is not loaded, but its stored copy is still there.
+          this.records.set(chunk.id, previous);
+          this.cancelBlobRemoval(previous.location);
+          this.queueBlobRemoval(location);
+        } else {
+          // It stays where it was, and so does its content.
+          this.placeUnloaded(prepared);
+          this.staleBlobs.add(chunk.id);
+        }
         this.changed();
         throw new Error(`Bucket ${bucket.getId()} was removed while the chunk was being stored`);
       }
       this.placeStored(bucket, prepared);
       this.staleBlobs.delete(chunk.id);
+      return isNew ? this.records.get(chunk.id) : undefined;
     });
 
     try {
       await this.save();
     } catch (error) {
-      if (isNew) {
-        const record = this.records.get(chunk.id);
-        if (record) this.queueBlobRemoval(record.location);
+      if (added && this.records.get(chunk.id) === added) {
+        this.queueBlobRemoval(added.location);
         this.records.delete(chunk.id);
-        bucket.detachChunk(chunk.id, false);
+        this.whilePlacing(() => bucket.detachChunk(chunk.id, false));
         this.changed();
       }
       throw error;
@@ -1129,22 +1174,37 @@ export class MemoryManager {
    *
    * @returns The location where the chunk was stored
    */
-  public async storeChunk(chunk: Chunk, preferredTier?: StorageTier): Promise<ChunkLocation> {
+  public async storeChunk(given: Chunk, preferredTier?: StorageTier): Promise<ChunkLocation> {
     this.requireOpen();
+    const chunk = withoutErasedContent(given);
     const location = await this.withKnownChunk(chunk.id, async () => {
-      this.owners.get(chunk.id)?.prepareChunk(chunk); // Throws if the bucket cannot hold it.
+      // Throws if the bucket cannot hold it.
+      (this.owners.get(chunk.id) ?? this.buckets.get(this.records.get(chunk.id)?.bucketId ?? ''))?.prepareChunk(chunk);
       const stored = await this.writeChunk(chunk, preferredTier);
 
       // Memory and storage must not disagree about a chunk that was edited.
       const live = this.liveChunk(chunk.id);
       if (live && integrityVerifier.calculateChunkHash(live) !== chunk.metadata.hash) {
-        this.owners.get(chunk.id)!.updateChunk({ ...chunk, memory: live.memory }, false);
+        this.whilePlacing(() => this.owners.get(chunk.id)!.updateChunk({ ...chunk, memory: live.memory }, false));
         this.staleBlobs.delete(chunk.id);
+      }
+      this.placeUnloaded(chunk);
+      // The bucket may have been renamed since this copy was taken, because of an erasure.
+      const bucketName = this.owners.get(chunk.id)?.getName();
+      if (bucketName !== undefined && chunk.metadata.bucketName !== bucketName) {
+        this.staleBlobs.add(chunk.id);
+        this.changed();
       }
       return stored;
     });
     await this.save();
     return { ...location };
+  }
+
+  /** Put a chunk that was just stored in the bucket it belongs to, if it was not loaded there. */
+  private placeUnloaded(chunk: Chunk): void {
+    if (this.owners.has(chunk.id)) return;
+    this.placeStored(this.buckets.get(this.records.get(chunk.id)?.bucketId ?? ''), cloneChunk(chunk));
   }
 
   /** Run a task on one chunk's storage, unless the chunk is removed while waiting for its turn. */
@@ -1194,11 +1254,16 @@ export class MemoryManager {
     this.records.set(chunk.id, {
       location,
       bucketId: this.owners.get(chunk.id)?.getId() ?? this.records.get(chunk.id)?.bucketId,
-      metadata: tombstoneMetadata((wasErased ? tombstone : chunk).metadata),
+      metadata: scopingMetadata((wasErased ? tombstone : chunk).metadata),
       memory: chunk.memory && { ...chunk.memory },
     });
     if (existing && !sameLocation(existing.location, location)) this.queueBlobRemoval(existing.location);
     this.manifest.markChanged();
+    // A marker took the place of a chunk that is not loaded.
+    const bucket = this.buckets.get(existing?.bucketId ?? '');
+    if (bucket && !owner && isTombstone(chunk) && !isErasedRecord(existing!)) {
+      this.neutralizeDerivedNames(new Map([[bucket, [undefined]]]));
+    }
     if (wasErased) {
       this.queueOverwrite(tombstone);
       this.changed();
@@ -1334,7 +1399,7 @@ export class MemoryManager {
 
   /** Whether a bucket, or one it is nested in, satisfies the query's bucket filters. */
   private inBucketScope(bucket: Bucket, query: MemoryQuery): boolean {
-    if (query.bucket === undefined && query.bucketName === undefined && query.bucketId === undefined) return true;
+    if (!hasBucketFilter(query)) return true;
     const lineage = this.lineage(bucket);
     return (query.bucket === undefined || lineage.some(entry => entry.getName() === query.bucket))
       && (query.bucketName === undefined || lineage.some(entry => entry.getName() === query.bucketName))
@@ -1351,18 +1416,17 @@ export class MemoryManager {
         .map(chunk => ({ bucket, chunk })));
   }
 
-  /** Stored chunks that are not loaded (offline or damaged) but match by their scoping metadata. */
+  /** Stored chunks that are not loaded (offline or damaged) but match, or may match, by their scoping metadata. */
   private matchingUnloadedChunks(query: MemoryQuery): Chunk[] {
     const facets = withoutBucketFilters(query);
-    const { includeDeleted: _deleted, includeExpired: _expired, ...conditions } = facets;
-    const unconditional = Object.keys(definedProps(conditions)).length === 0;
+    const anyBucket = !hasBucketFilter(query);
     return this.unloadedRecords().flatMap(([id, record]) => {
       const bucket = this.buckets.get(record.bucketId ?? '');
       const chunk = unloadedChunk(id, record);
       const matches = bucket
         // Stores from older versions lack the metadata: then only the bucket is known.
-        ? this.inBucketScope(bucket, query) && (record.metadata ? memoryMatchesQuery(chunk, facets) : unconditional)
-        : memoryMatchesQuery(chunk, query);
+        ? this.inBucketScope(bucket, query) && (!record.metadata || memoryMatchesQuery(chunk, facets))
+        : (anyBucket && !record.metadata) || memoryMatchesQuery(chunk, query);
       return matches ? [chunk] : [];
     });
   }
@@ -1394,12 +1458,12 @@ export class MemoryManager {
    * appear unless `includeDeleted` is set.
    */
   public deleteMemories(query: MemoryQuery, reason?: string, options: MemoryMutationOptions = {}): MemoryMutationResult {
-    return this.eraseMemories('delete', { ...query, includeDeleted: true }, reason, options);
+    return this.eraseMemories('delete', query, reason, options);
   }
 
   /** Delete the content of every memory whose expiry date has passed. */
   public purgeExpired(reason: string = 'expired'): MemoryMutationResult {
-    return this.eraseMemories('delete', { includeDeleted: true }, reason, {}, record => isExpired(record));
+    return this.eraseMemories('delete', {}, reason, {}, record => isExpired(record));
   }
 
   private eraseMemories(
@@ -1411,8 +1475,10 @@ export class MemoryManager {
   ): MemoryMutationResult {
     this.requireUsable();
     assertExplicitQuery(query);
-    const scope: MemoryQuery = { ...query, includeExpired: true };
+    const { includeDeleted: _deleted, includeExpired: _expired, ...conditions } = withoutBucketFilters(query);
+    const unconditional = Object.keys(definedProps(conditions)).length === 0;
     const deleting = operation === 'delete';
+    const scope: MemoryQuery = { ...query, includeExpired: true, ...(deleting ? { includeDeleted: true } : {}) };
     const affected: ReceiptAffectedRecord[] = [];
     let matched = 0;
     let held = 0;
@@ -1450,8 +1516,8 @@ export class MemoryManager {
 
     for (const chunk of this.matchingUnloadedChunks(scope)) {
       if (only && !only(chunk)) continue;
-      if (!this.records.get(chunk.id)!.metadata && !options.overrideLegalHold) {
-        // From an older version: whether it is on legal hold is not known yet.
+      if (!this.records.get(chunk.id)!.metadata && !(options.overrideLegalHold && unconditional)) {
+        // From an older version: whether it matches or is on legal hold is not known yet.
         matched++;
         held++;
         continue;
@@ -1510,7 +1576,7 @@ export class MemoryManager {
       for (const bucket of this.lineage(start)) {
         // Older versions did not note that a trace was named after a prompt.
         const isTraceName = () => bucket === start
-          && lost.some(metadata => metadata && isInferredTraceName(metadata, bucket.getName()));
+          && lost.some(metadata => metadata?.bucketId === bucket.getId() && isInferredTraceName(metadata, bucket.getName()));
         if (!bucket.hasDerivedName() && !isTraceName()) continue;
         const all = affected.get(bucket) ?? [];
         for (const metadata of lost) all.push(metadata);
@@ -1531,6 +1597,19 @@ export class MemoryManager {
       const isEmpty = live.length === 0 && !withUnloaded.has(bucket);
       if (isEmpty || lost.some(metadata => !metadata || isInferredName(metadata, name))) this.neutralizeName(bucket);
     }
+  }
+
+  /** Buckets named after a prompt that never got stored, e.g. because of a crash, must not keep its words. */
+  private neutralizeUnusedNames(): boolean {
+    const used = new Set<Bucket>();
+    for (const [id, { bucketId }] of this.records) {
+      const bucket = this.owners.get(id) ?? this.buckets.get(bucketId ?? '');
+      if (bucket) this.lineage(bucket).forEach(entry => used.add(entry));
+    }
+    for (const bucket of this.owners.values()) this.lineage(bucket).forEach(entry => used.add(entry));
+    const unused = Array.from(this.buckets.values()).filter(bucket => bucket.hasDerivedName() && !used.has(bucket));
+    unused.forEach(bucket => this.neutralizeName(bucket));
+    return unused.length > 0;
   }
 
   private neutralizeName(bucket: Bucket): void {
@@ -1559,6 +1638,7 @@ export class MemoryManager {
    */
   public exportMemories(query: MemoryQuery = {}): MemorySet {
     this.requireUsable();
+    assertExplicitQuery(query);
     const includeDeleted = !!query.includeDeleted;
     const memories = this.listMemories(query);
     const present = <T>(value: T | null): value is T => value !== null;
@@ -1718,7 +1798,7 @@ export class MemoryManager {
         location: record.location,
         healthy: record.unhealthyReason === undefined,
         unhealthyReason: record.unhealthyReason,
-        metadata: live ? tombstoneMetadata(live.metadata) : record.metadata,
+        metadata: live ? scopingMetadata(live.metadata) : record.metadata,
         memory: live?.memory ?? record.memory,
       };
     });
@@ -1746,12 +1826,11 @@ export class MemoryManager {
       return { ...base, type: 'external' };
     }
     const absolute = path.resolve(provider.getBasePath());
-    const relative = path.relative(path.resolve(this.basePath), absolute);
-    const isInside = relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    const storePath = path.resolve(this.basePath);
     return {
       ...base,
       type: 'local',
-      basePath: isInside ? relative : absolute,
+      basePath: isInside(storePath, absolute) ? path.relative(storePath, absolute) : absolute,
       maxSizeBytes: provider.getMaxSizeBytes(),
     };
   }
@@ -1791,7 +1870,28 @@ export class MemoryManager {
       const bucketUnknown = !known && !healthy && !metadata;
       this.records.set(id, { location, bucketId: known, metadata, memory, ...(bucketUnknown ? { bucketUnknown } : {}) });
     }
+    await this.dropErasedCopies();
     await this.restoreRecords(Array.from(this.records));
+  }
+
+  /** Chunks added before the store was opened must not replace what it has erased or holds. */
+  private async dropErasedCopies(): Promise<void> {
+    for (const [id, record] of this.records) {
+      const early = this.liveChunk(id);
+      if (!early) continue;
+      const pending = this.pendingErasures.get(id);
+      let stored = pending?.kind === 'overwrite' ? pending.tombstone : unloadedChunk(id, record);
+      if (!isTombstone(stored) && (!record.metadata || isOnHold(record))) {
+        stored = await this.readBlob(id, record.location).catch(() => stored);
+      }
+      try {
+        assertReplaceable(stored, early);
+      } catch (error) {
+        console.warn(`${messageOf(error)}: the copy added before the store was opened is dropped`);
+        this.owners.get(id)?.detachChunk(id, false);
+        this.staleBlobs.delete(id);
+      }
+    }
   }
 
   private async restoreFromProvider(providerId: string): Promise<void> {
@@ -1825,7 +1925,7 @@ export class MemoryManager {
         const chunk = record.metadata ? undefined : await this.readBlob(id, record.location);
         delete record.unhealthyReason;
         if (!chunk) return undefined;
-        record.metadata = tombstoneMetadata(chunk.metadata);
+        record.metadata = scopingMetadata(chunk.metadata);
         if (!record.bucketUnknown || !this.buckets.has(chunk.metadata.bucketId ?? '')) return undefined;
         record.bucketId = chunk.metadata.bucketId;
         return chunk;
@@ -1916,6 +2016,14 @@ function providersInUse(
 }
 
 /** A stand-in for a chunk of which only the record is at hand. */
+function hasBucketFilter({ bucket, bucketName, bucketId }: MemoryQuery): boolean {
+  return bucket !== undefined || bucketName !== undefined || bucketId !== undefined;
+}
+
+function removalKey({ providerId, key }: ChunkLocation): string {
+  return `${providerId}/${key}`;
+}
+
 function unloadedChunk(id: string, { metadata }: ChunkRecord): Chunk {
   return { id, content: '', embedding: [], summaries: [], metadata: clonePlain(metadata ?? { tags: [] } as unknown as Metadata) };
 }

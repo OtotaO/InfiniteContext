@@ -23,7 +23,7 @@ import type { ManifestBucket, ManifestProvider, MemoryManifest, PendingErasure }
 import type { ChunkLocation } from '../core/types.js';
 import { forEachConcurrent } from './Concurrency.js';
 import { errorHandler, StorageError, ErrorCodes } from './ErrorHandler.js';
-import { ensurePrivateDir, isNotFound, isTempFileName, pathExists, resolveInside, writeFileAtomic } from './FileUtils.js';
+import { ensurePrivateDir, isInside, isNotFound, isTempFileName, pathExists, resolveInside, writeFileAtomic } from './FileUtils.js';
 import { calculateChunkHash, calculateManifestHash, verifyManifest } from './IntegrityVerifier.js';
 import { createOperation, executeTransaction, TransactionOperation, TransactionStatus } from './TransactionManager.js';
 
@@ -369,8 +369,11 @@ export class BackupManager {
       });
       const live = existing instanceof DamagedManifestError ? undefined : existing;
       const madeHere = metadata.sourcePath === await canonicalPath(targetPath);
-      const areas = await recoveryAreas(targetPath, manifest, live, madeHere, options);
-      const { abandoned, unavailable } = await areasNotInBackup(targetPath, manifest, live, areas, options);
+      const areas = await recoveryAreas(targetPath, manifest, live, madeHere, options, existing instanceof DamagedManifestError);
+      await assertAvailable(targetPath, live, areas);
+      const { abandoned, unavailable, shared, leftAlone } =
+        await areasNotInBackup(targetPath, manifest, live, madeHere, areas, metadata, options);
+      if (!madeHere) await assertNotInUse(metadata.sourcePath, [...areas, ...abandoned]);
 
       if (existing instanceof DamagedManifestError || (live && hasData(live)) || await holdBlobs(areas)) {
         if (!options.overwriteExisting) {
@@ -387,8 +390,11 @@ export class BackupManager {
 
       // Staged inside each destination directory, so that the swap consists of renames.
       const baseWork = path.join(targetPath, runName);
-      const areaWork = [...areas, ...abandoned].map((area, position) => path.join(area.dir, `${runName}-${position}`));
-      workDirs.push(baseWork, ...areaWork);
+      // Providers that share a directory share the working directory in it.
+      const dirs = await Promise.all(areas.map(area => canonicalPath(area.dir)));
+      const areaWork = [...areas, ...abandoned].map((area, position) =>
+        path.join(area.dir, `${runName}-${position < areas.length ? dirs.indexOf(dirs[position]) : position}`));
+      workDirs.push(...new Set([baseWork, ...areaWork]));
       for (const dir of workDirs) await ensurePrivateDir(path.join(dir, 'staged'));
 
       const wanted = areas.map(area => blobNames(blobLocations(manifest), area.providerId));
@@ -412,11 +418,32 @@ export class BackupManager {
       );
 
       const moves: TransactionOperation<void>[] = [];
+      const canonicalTarget = await canonicalPath(targetPath);
       for (const [position, area] of areas.entries()) {
-        const known = live ? blobNames(blobLocations(live), area.providerId) : new Set<string>();
-        moves.push(...await swapOperations(areaWork[position], area.dir, name =>
-          BLOB_NAME.test(name) || isTempFileName(name) || known.has(name)));
+        if (dirs.indexOf(dirs[position]) !== position) continue;
+        const providers = [
+          ...areas.filter((_, other) => dirs[other] === dirs[position]),
+          ...shared.filter(({ dir }) => dir === dirs[position]),
+        ].map(({ providerId }) => providerId);
+        const erasing = new Set(live ? providers.flatMap(id => [...blobNames(erasureLocations(live), id)]) : []);
+        const known = new Set(live ? providers.flatMap(id => [...blobNames([...blobLocations(live), ...erasureLocations(live)], id)]) : []);
+        const staged = new Set(await fs.readdir(path.join(areaWork[position], 'staged')));
+        // The backup may lack blobs that it refers to. The only copy is then the one here.
+        const kept = new Set(providers.flatMap(id => [...blobsNotInBackup(manifest, metadata, id)]).filter(name => !erasing.has(name)));
+        // Other stores may use a directory outside this one.
+        const own = isInside(canonicalTarget, dirs[position]);
+        const obsolete = (name: string) =>
+          !kept.has(name) && ((own && BLOB_NAME.test(name)) || isTempFileName(name) || known.has(name));
+        if (!own) {
+          const unknown = (await fs.readdir(area.dir)).filter(name => BLOB_NAME.test(name) && !staged.has(name) && !kept.has(name) && !known.has(name));
+          if (unknown.length > 0) {
+            report(`Files in ${area.dir} were left alone`, new Error(
+              `${unknown.length} of them are not in the backup, and may be memories stored after it or belong to another store`));
+          }
+        }
+        moves.push(...await swapOperations(areaWork[position], area.dir, obsolete));
       }
+      for (const { dir, reason } of leftAlone) report(`Files in ${dir} were left alone`, new Error(reason));
       for (const [position, { dir, names }] of abandoned.entries()) {
         moves.push(...await swapOperations(areaWork[areas.length + position], dir, name => names.has(name)));
       }
@@ -801,6 +828,13 @@ function blobNames(locations: ChunkLocation[], providerId: string): Set<string> 
     location?.providerId === providerId && isBlobKey(location.key) ? [location.key, location.key + SIDECAR_SUFFIX] : []));
 }
 
+/** File names of blobs in one provider that a backed up manifest refers to, but the backup lacks. */
+function blobsNotInBackup(manifest: MemoryManifest, metadata: BackupMetadata, providerId: string): Set<string> {
+  const files = new Set(metadata.files.map(file => file.path));
+  const dir = `${STORAGE_DIR}/${metadata.localProviders.indexOf(providerId)}`;
+  return blobNames(blobLocations(manifest).filter(location => !files.has(`${dir}/${location?.key}`)), providerId);
+}
+
 /** The local providers of a store with the directory of each, as recorded in a manifest. */
 function localPaths(basePath: string, manifest: MemoryManifest | undefined): Map<string, string> {
   const isLocal = (provider: ManifestProvider): provider is ManifestProvider & { basePath: string } =>
@@ -816,11 +850,6 @@ async function locateLocalStorage(basePath: string, manifest: MemoryManifest): P
   const recorded = localPaths(basePath, manifest).get(DEFAULT_PROVIDER_ID);
   if (!recorded || isInside(basePath, recorded)) return recorded ?? standard;
   return (await pathExists(standard)) || !(await pathExists(recorded)) ? standard : recorded;
-}
-
-function isInside(basePath: string, target: string): boolean {
-  const relative = path.relative(basePath, target);
-  return relative !== '' && relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative);
 }
 
 /** Where a store keeps the blobs of each local provider. */
@@ -846,7 +875,8 @@ async function recoveryAreas(
   manifest: MemoryManifest,
   live: MemoryManifest | undefined,
   madeHere: boolean,
-  { localStoragePath, localStoragePaths }: RecoveryOptions
+  { localStoragePath, localStoragePaths }: RecoveryOptions,
+  damaged: boolean
 ): Promise<StorageArea[]> {
   let defaultDir = path.join(targetPath, STORAGE_DIR);
   if (localStoragePath) {
@@ -864,13 +894,52 @@ async function recoveryAreas(
   }
 
   const targetPaths = targetLocalPaths(targetPath, live, localStoragePaths);
-  const providerIds = new Set([...localPaths(targetPath, manifest).keys(), DEFAULT_PROVIDER_ID]);
-  return Array.from(providerIds, (providerId, position) => ({
-    providerId,
-    dir: providerId === DEFAULT_PROVIDER_ID
-      ? defaultDir
-      : targetPaths.get(providerId) ?? path.join(targetPath, `${STORAGE_DIR}-${position}`),
-  }));
+  const recordedPaths = localPaths(targetPath, manifest);
+  const providerIds = [...new Set([...recordedPaths.keys(), DEFAULT_PROVIDER_ID])];
+  if (madeHere) {
+    // Nothing else tells where this store kept its blobs.
+    for (const [providerId, recorded] of recordedPaths) {
+      if (providerId === DEFAULT_PROVIDER_ID || (targetPaths.get(providerId) ?? recorded) !== recorded) continue;
+      if (isInside(targetPath, recorded) || await pathExists(recorded)) targetPaths.set(providerId, recorded);
+      else if (damaged) { // Also if the instance names it: it is the folder the store used.
+        throw new Error(
+          `The folder ${recorded} of storage provider "${providerId}" is missing. ` +
+          'Make it available again, or name another one in localStoragePaths'
+        );
+      }
+    }
+  }
+  const taken = new Set(await Promise.all([defaultDir, ...targetPaths.values()].map(canonicalPath)));
+  const areas: StorageArea[] = [];
+  for (const [position, providerId] of providerIds.entries()) {
+    let dir = providerId === DEFAULT_PROVIDER_ID ? defaultDir : targetPaths.get(providerId);
+    for (let number = position; !dir; number++) {
+      const candidate = path.join(targetPath, `${STORAGE_DIR}-${number}`);
+      const canonical = await canonicalPath(candidate);
+      if (taken.has(canonical)) continue;
+      taken.add(canonical);
+      dir = candidate;
+    }
+    areas.push({ providerId, dir });
+  }
+  return areas;
+}
+
+/**
+ * Creating a missing folder anew would hide that its content, and erasures
+ * waiting for it, are out of reach. The store's own folders are just recreated.
+ */
+async function assertAvailable(targetPath: string, live: MemoryManifest | undefined, areas: StorageArea[]): Promise<void> {
+  if (!live) return;
+  const recorded = localPaths(targetPath, live);
+  for (const { providerId, dir } of areas) {
+    if (recorded.get(providerId) !== dir || isInside(targetPath, dir) || await pathExists(dir)) continue;
+    if (blobNames([...blobLocations(live), ...erasureLocations(live)], providerId).size === 0) continue;
+    throw new Error(
+      `The folder ${dir} of storage provider "${providerId}" is missing although the store refers to content in it. ` +
+      'Make it available again, or create an empty one to go on without it'
+    );
+  }
 }
 
 /** Where the target store keeps the blobs of each local provider: as the caller says, else as recorded. */
@@ -886,41 +955,101 @@ function targetLocalPaths(
 }
 
 /**
- * Local providers of the live store that are not in the backup, e.g. added since.
- * Nothing will refer to their blobs any more, so these have to go too. Only the
- * names the live store refers to are ours to remove: other stores may use the
- * same directory.
+ * A copy of a store still records the folders outside it that the original uses,
+ * and a backup made from the original has names of its files.
+ */
+async function assertNotInUse(sourcePath: string, areas: StorageArea[]): Promise<void> {
+  // Whatever is wrong with that store does not concern this one.
+  const source = await readManifest(sourcePath).catch(() => undefined);
+  const used = await Promise.all([...localPaths(sourcePath, source).values()].map(dir => canonicalPath(dir).catch(() => dir)));
+  for (const { providerId, dir } of areas) {
+    if (!used.includes(await canonicalPath(dir))) continue;
+    throw new Error(
+      `The folder ${dir} of storage provider "${providerId}" is also used by the store at ${sourcePath}, which the backup was made from. ` +
+      'Recover into another folder, or remove that store first if it is no longer needed'
+    );
+  }
+}
+
+/**
+ * Folders of local providers that the recovery does not fill: of providers that
+ * are not in the backup, e.g. added since, and those that a provider no longer
+ * uses because the caller names another one. Nothing will refer to their blobs
+ * any more, so these have to go too, or be reported. Only the names the live
+ * store refers to are ours to remove: other stores may use the same directory.
  */
 async function areasNotInBackup(
   targetPath: string,
   manifest: MemoryManifest,
   live: MemoryManifest | undefined,
+  madeHere: boolean,
   areas: StorageArea[],
+  metadata: BackupMetadata,
   { localStoragePaths }: RecoveryOptions
-): Promise<{ abandoned: Array<StorageArea & { names: Set<string> }>; unavailable: StorageArea[] }> {
+): Promise<{
+  abandoned: Array<StorageArea & { names: Set<string> }>;
+  unavailable: StorageArea[];
+  shared: StorageArea[];
+  leftAlone: Array<{ dir: string; reason: string }>;
+}> {
   const abandoned: Array<StorageArea & { names: Set<string> }> = [];
   const unavailable: StorageArea[] = [];
-  if (!live) return { abandoned, unavailable };
+  const shared: StorageArea[] = [];
+  const leftAlone: Array<{ dir: string; reason: string }> = [];
 
+  const canonicalTarget = await canonicalPath(targetPath);
   const covered = new Set(await Promise.all(areas.map(area => canonicalPath(area.dir))));
-  const targetPaths = targetLocalPaths(targetPath, live, localStoragePaths);
-  for (const providerId of localPaths(targetPath, live).keys()) {
-    if (areas.some(area => area.providerId === providerId)) continue;
-    const dir = targetPaths.get(providerId)!;
-    try {
-      if (covered.has(await canonicalPath(dir))) continue;
-      await fs.access(dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
-    } catch {
-      // For example a disk that is not mounted.
-      unavailable.push({ providerId, dir });
-      continue;
+  // Without a readable index, the backup tells where the store kept its blobs.
+  const recordedPaths = new Map([
+    ...[...localPaths(targetPath, manifest)].filter(([, dir]) => madeHere || isInside(targetPath, dir)),
+    ...localPaths(targetPath, live),
+  ]);
+  const currentPaths = targetLocalPaths(targetPath, live, localStoragePaths);
+  for (const { providerId, dir } of areas) currentPaths.set(providerId, dir);
+
+  for (const [providerId, current] of currentPaths) {
+    const names = live ? blobNames([...blobLocations(live), ...erasureLocations(live)], providerId) : new Set<string>();
+    const erasing = live ? blobNames(erasureLocations(live), providerId) : new Set<string>();
+    // The backup may lack blobs that it refers to, for example if the provider was offline.
+    const kept = new Set([...blobsNotInBackup(manifest, metadata, providerId)].filter(name => !erasing.has(name)));
+    const folders = areas.some(area => area.providerId === providerId) ? [] : [{ dir: current, isOld: false }];
+
+    const recorded = recordedPaths.get(providerId) ?? current;
+    if (await canonicalPath(recorded) !== await canonicalPath(current)) {
+      const reason = `Storage provider "${providerId}" now uses another folder`;
+      if (!(await pathExists(recorded))) {
+        // Unless it was only renamed, it may come back with content and unfinished erasures.
+        const present = await fs.readdir(current).catch((): string[] => []);
+        if ([...names].some(name => !name.endsWith(SIDECAR_SUFFIX) && !present.includes(name))) {
+          leftAlone.push({ dir: recorded, reason: `${reason}, and this one is missing` });
+        }
+      } else if (isInside(canonicalTarget, await canonicalPath(recorded))) {
+        folders.push({ dir: recorded, isOld: true });
+      } else {
+        // This store may be a copy, and the folder still that of the original.
+        leftAlone.push({ dir: recorded, reason });
+      }
     }
-    // The backup can refer to a provider that it does not list, if that was offline.
-    const kept = blobNames(blobLocations(manifest), providerId);
-    const names = Array.from(blobNames([...blobLocations(live), ...erasureLocations(live)], providerId));
-    abandoned.push({ providerId, dir, names: new Set(names.filter(name => !kept.has(name))) });
+
+    for (const { dir, isOld } of folders) {
+      const canonical = await canonicalPath(dir).catch(() => dir);
+      const isCovered = covered.has(canonical);
+      const isAvailable = await fs.access(dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK).then(() => true, () => false);
+      if (!isAvailable && !isCovered) {
+        // For example a disk that is not mounted.
+        unavailable.push({ providerId, dir });
+        continue;
+      }
+      const present = isAvailable ? await fs.readdir(dir) : [];
+      const others = present.filter(name => (kept.has(name) ? isOld : !isCovered && BLOB_NAME.test(name) && !names.has(name)));
+      if (others.length > 0) {
+        leftAlone.push({ dir, reason: `${others.length} of them are not in the backup, and may be memories stored after it or belong to another store` });
+      }
+      if (isCovered) shared.push({ providerId, dir: canonical });
+      else abandoned.push({ providerId, dir, names: new Set([...names].filter(name => !kept.has(name))) });
+    }
   }
-  return { abandoned, unavailable };
+  return { abandoned, unavailable, shared, leftAlone };
 }
 
 /**
@@ -993,6 +1122,20 @@ function moveOperation(from: string, to: string): TransactionOperation<void> {
   );
 }
 
+function copyOperation(from: string, to: string): TransactionOperation<void> {
+  let copied = false;
+  return createOperation(
+    `Copy ${from} to ${to}`,
+    async () => {
+      await fs.copyFile(from, to);
+      copied = true;
+    },
+    async () => {
+      if (copied) await fs.rename(to, from);
+    }
+  );
+}
+
 /**
  * Operations that put `<workDir>/staged/*` in place in a live directory. Entries
  * they replace, and other entries selected by `isObsolete`, go to
@@ -1010,10 +1153,14 @@ async function swapOperations(
   const live = new Set(await fs.readdir(liveDir));
 
   const retire = (name: string) => moveOperation(path.join(liveDir, name), path.join(previousDir, name));
+  // Copied, so that at every moment there is a manifest: without one, the store would open empty.
+  const preserve = (name: string) => name === MANIFEST_FILE
+    ? copyOperation(path.join(liveDir, name), path.join(previousDir, name))
+    : retire(name);
   return [
     ...Array.from(live).filter(name => !stagedNames.has(name) && isObsolete(name)).map(retire),
     ...staged.flatMap(name => [
-      ...(live.has(name) ? [retire(name)] : []),
+      ...(live.has(name) ? [preserve(name)] : []),
       moveOperation(path.join(workDir, 'staged', name), path.join(liveDir, name)),
     ]),
   ];
