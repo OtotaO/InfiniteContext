@@ -51,9 +51,12 @@ const DATA_MIME_TYPE = 'application/octet-stream';
 /** Drive's limit for one property: key plus value, in UTF-8 bytes. */
 const MAX_PROPERTY_BYTES = 124;
 
-/** googleapis is large, so it is only loaded when Drive is actually used. */
+/**
+ * googleapis is large, so it is only loaded when Drive is actually used, and only
+ * its Drive part: the types of all Google services take a compiler over 1 GB.
+ */
 async function createGoogleClient(credentials: GoogleDriveCredentials): Promise<GoogleDriveClient> {
-  const { google } = await import('googleapis');
+  const google = await import('googleapis/build/src/apis/drive/index.js');
   const auth = new google.auth.OAuth2(credentials.clientId, credentials.clientSecret, credentials.redirectUri);
   auth.setCredentials({ refresh_token: credentials.refreshToken });
   return google.drive({ version: 'v3', auth }) as unknown as GoogleDriveClient;

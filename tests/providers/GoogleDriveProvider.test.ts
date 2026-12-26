@@ -208,10 +208,10 @@ describe('GoogleDriveProvider', () => {
 
   it('loads googleapis only when connecting', () => {
     jest.isolateModules(() => {
-      jest.doMock('googleapis', () => { throw new Error('loaded too early'); });
-       
+      const modules = ['googleapis', 'googleapis/build/src/apis/drive/index.js'];
+      modules.forEach(name => jest.doMock(name, () => { throw new Error('loaded too early'); }));
       expect(() => require('../../src/providers/GoogleDriveProvider')).not.toThrow();
-      jest.dontMock('googleapis');
+      modules.forEach(name => jest.dontMock(name));
     });
   });
 });
