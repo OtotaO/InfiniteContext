@@ -2,7 +2,8 @@ import { describe, expect, it, beforeEach } from '@jest/globals';
 import { VectorStore } from '../../src/core/VectorStore.js';
 import { Chunk } from '../../src/core/types.js';
 import { indexManager, IndexType } from '../../src/utils/IndexManager.js';
-import { v4 as uuidv4 } from 'uuid';
+import { itWithHnsw } from '../hnsw.js';
+import { randomUUID } from 'crypto';
 import { mkdtemp, readFile, stat, unlink } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -213,7 +214,7 @@ describe('VectorStore', () => {
       expect(secondShard.entries).toHaveLength(1);
     });
 
-    it('should build and query an approximate HNSW index', async () => {
+    itWithHnsw('should build and query an approximate HNSW index', async () => {
       const tempDir = await mkdtemp(join(tmpdir(), 'index-manager-hnsw-'));
       const params = { type: IndexType.HNSW, dimension, metric: 'cosine' as const, M: 16, efConstruction: 100 };
       const outputPath = join(tempDir, 'hnsw-index.json');
@@ -244,11 +245,11 @@ describe('VectorStore', () => {
   // Helper function to create test chunks
   function createTestChunk(dim: number, embedding?: number[]): Chunk {
     return {
-      id: uuidv4(),
+      id: randomUUID(),
       content: 'Test content',
       embedding: embedding || Array(dim).fill(0).map(() => Math.random()),
       metadata: {
-        id: uuidv4(),
+        id: randomUUID(),
         timestamp: new Date().toISOString(),
         domain: 'test',
         source: 'test',

@@ -1,1192 +1,223 @@
-# InfiniteContext API Reference
+# API reference
 
-This document provides a comprehensive reference for the InfiniteContext API, including all public classes, methods, and interfaces.
+The essentials of the public API. Every export also has complete type declarations with comments, which editors show.
 
-## Table of Contents
-
-- [Main API](#main-api)
-- [Core Components](#core-components)
-- [Storage Providers](#storage-providers)
-- [Summarization](#summarization)
+- [InfiniteContext](#infinitecontext)
+  - [Lifecycle](#lifecycle) · [Storing](#storing) · [Retrieving](#retrieving) · [Governance](#governance) · [Profiles](#profiles) · [Backup and recovery](#backup-and-recovery) · [Import and export](#import-and-export) · [Monitoring](#monitoring) · [Integrity and index files](#integrity-and-index-files)
+- [MemoryManager](#memorymanager)
+- [Bucket and VectorStore](#bucket-and-vectorstore)
+- [SummarizationEngine](#summarizationengine)
+- [Storage providers](#storage-providers)
+- [Errors](#errors)
 - [Types](#types)
 
-## Main API
+## InfiniteContext
 
-### InfiniteContext
-
-The main entry point for using the system. Provides a simplified API for common operations.
-
-#### Constructor
-
-```typescript
-constructor(options: {
-  basePath?: string;
-  openai?: OpenAI;
-  embeddingModel?: string;
-  llmModel?: string;
-  profileMemory?: Partial<UserProfilePrivacySettings>;
-  googleDriveCredentials?: {
-    clientId: string;
-    clientSecret: string;
-    redirectUri: string;
-    refreshToken: string;
-  };
-} = {})
-```
-
-Creates a new InfiniteContext instance with the specified options:
-
-- `basePath`: The base path for storing data (default: `~/.infinite-context`)
-- `openai`: An instance of the OpenAI client for embeddings and summarization
-- `embeddingModel`: The OpenAI embedding model to use (default: `text-embedding-3-small`)
-- `llmModel`: The OpenAI language model to use (default: `gpt-3.5-turbo`)
-- `profileMemory`: Privacy settings for profile memory extraction and storage
-- `googleDriveCredentials`: Credentials for Google Drive integration
-
-#### Methods
-
-##### initialize
-
-```typescript
-async initialize(options: {
-  addGoogleDrive?: boolean;
-  googleDriveCredentials?: {
-    clientId: string;
-    clientSecret: string;
-    redirectUri: string;
-    refreshToken: string;
-  };
-  enableMemoryMonitoring?: boolean;
-  memoryMonitoringConfig?: Partial<{
-    bucketSizeThresholdMB: number;
-    providerCapacityThresholdPercent: number;
-    domainGrowthThresholdPercent: number;
-    monitoringIntervalMs: number;
-  }>;
-} = {}): Promise<void>
-```
-
-Initializes the system with the specified options:
-
-- `addGoogleDrive`: Whether to add Google Drive as a storage provider
-- `googleDriveCredentials`: Credentials for Google Drive integration
-- `enableMemoryMonitoring`: Whether to enable memory monitoring
-- `memoryMonitoringConfig`: Configuration for memory monitoring
-
-##### storeContent
-
-```typescript
-async storeContent(
-  content: string,
-  options: {
-    bucketName?: string;
-    bucketDomain?: string;
-    metadata?: Partial<Omit<Metadata, 'id' | 'timestamp'>>;
-    summarize?: boolean;
-    preferredTier?: StorageTier;
-    extractProfile?: boolean;
-    userId?: string;
-    episodeId?: string;
-    traceId?: string;
-  } = {}
-): Promise<string>
-```
-
-Stores content in the system and returns the ID of the created chunk:
-
-- `content`: The content to store
-- `bucketName`: The name of the bucket to store the content in (default: `default`)
-- `bucketDomain`: The domain of the bucket (default: `general`)
-- `metadata`: Additional metadata to associate with the content
-- `summarize`: Whether to generate summaries for the content (default: `true`)
-- `preferredTier`: The preferred storage tier (default: `StorageTier.LOCAL`)
-- `extractProfile`: Whether to extract durable profile memory from this episode
-- `userId`: The user profile owner when extracting profile memory
-- `episodeId`: The source episode ID to link profile fields to (defaults to the chunk ID)
-- `traceId`: The trace ID to link extracted profile fields to
-
-##### retrieveContent
-
-```typescript
-async retrieveContent(
-  query: string,
-  options: {
-    bucketName?: string;
-    bucketDomain?: string;
-    maxResults?: number;
-    minScore?: number;
-    includeProfiles?: boolean;
-    userId?: string;
-    maxProfileSnippets?: number;
-  } = {}
-): Promise<Array<{ chunk: Chunk, score: number, profileSnippets?: UserProfileSnippet[] }>>
-```
-
-Retrieves content from the system based on a query:
-
-- `query`: The query to search for
-- `bucketName`: The name of the bucket to search in (optional)
-- `bucketDomain`: The domain of the bucket to search in (optional)
-- `maxResults`: The maximum number of results to return (default: `10`)
-- `minScore`: The minimum similarity score for results (default: `0.7`)
-- `includeProfiles`: Whether to attach relevant profile snippets to each result
-- `userId`: Limits profile snippets to one user's profile memories
-- `maxProfileSnippets`: Maximum number of profile snippets to include
-
-##### assembleAgentContext
-
-```typescript
-async assembleAgentContext(
-  query: string,
-  options: {
-    bucketName?: string;
-    bucketDomain?: string;
-    maxResults?: number;
-    minScore?: number;
-    userId?: string;
-    maxProfileSnippets?: number;
-  } = {}
-): Promise<{
-  contentResults: Array<{ chunk: Chunk, score: number }>;
-  profileSnippets: UserProfileSnippet[];
-}>
-```
-
-Assembles normal retrieval results plus separately stored profile snippets for agent prompt construction. Profile snippets are linked to their source episode IDs and trace IDs.
-
-##### getUserProfileMemories
-
-```typescript
-getUserProfileMemories(userId?: string): UserProfileMemory[]
-```
-
-Inspects stored profile memories after applying current privacy controls.
-
-##### deleteUserProfileMemory
-
-```typescript
-async deleteUserProfileMemory(options: {
-  profileId?: string;
-  userId?: string;
-} = {}): Promise<number>
-```
-
-Deletes one profile memory by ID or all profile memories for a user.
-
-##### setProfilePrivacy
-
-```typescript
-setProfilePrivacy(settings: Partial<UserProfilePrivacySettings>): UserProfilePrivacySettings
-```
-
-Updates profile memory privacy controls. Set `enabled: false` to disable future profile extraction/storage and exclude profile snippets from retrieval. Use `disabledFields` or `disabledFieldKeys` to suppress specific profile categories or field keys.
-
-##### getProfilePrivacy
-
-```typescript
-getProfilePrivacy(): UserProfilePrivacySettings
-```
-
-Returns the current profile memory privacy controls.
-
-##### summarize
-
-```typescript
-async summarize(
-  text: string,
-  options: {
-    levels?: number;
-  } = {}
-): Promise<string[]>
-```
-
-Generates summaries for a piece of text:
-
-- `text`: The text to summarize
-- `levels`: The number of summary levels to generate (default: `1`)
-
-##### getMemoryStats
-
-```typescript
-async getMemoryStats(): Promise<any>
-```
-
-Gets memory usage statistics for the system.
-
-##### getMemoryAlerts
-
-```typescript
-getMemoryAlerts(includeAcknowledged: boolean = false): any[]
-```
-
-Gets current memory alerts:
-
-- `includeAcknowledged`: Whether to include acknowledged alerts (default: `false`)
-
-##### acknowledgeMemoryAlert
-
-```typescript
-acknowledgeMemoryAlert(alertId: string): boolean
-```
-
-Acknowledges a memory alert:
-
-- `alertId`: The ID of the alert to acknowledge
-
-##### addMemoryAlertHandler
-
-```typescript
-addMemoryAlertHandler(handler: (alert: any) => void): void
-```
-
-Adds a memory alert handler:
-
-- `handler`: The handler function to add
-
-## Core Components
-
-### MemoryExtractor
-
-Extracts durable profile-memory signals from source episodes. The default extractor uses conservative transparent heuristics for preferences, interests, emotional state, and behavioral patterns.
-
-```typescript
-const extractor = new MemoryExtractor({
-  profilePrivacy: {
-    enabled: true,
-    disabledFields: ['emotionalState'],
-    disabledFieldKeys: ['preferences.favorite'],
-  },
-});
-
-const profile = extractor.extractProfileMemory({
-  content: 'I prefer concise summaries. I am interested in robotics.',
-  userId: 'user-123',
-  episodeId: 'episode-456',
-  traceId: 'trace-789',
-});
-```
-
-Extracted profile memories are stored separately from normal chunks and preserve source episode/trace links for auditability and deletion workflows.
-
-### MemoryManager
-
-The central coordinator of the system. Manages buckets, storage providers, and memory monitoring.
-
-#### Constructor
-
-```typescript
-constructor(options: {
-  basePath?: string;
-  embeddingFunction?: (text: string) => Promise<Vector>;
-  monitoringConfig?: Partial<{
-    bucketSizeThresholdMB: number;
-    providerCapacityThresholdPercent: number;
-    domainGrowthThresholdPercent: number;
-    monitoringIntervalMs: number;
-  }>;
-} = {})
-```
-
-Creates a new MemoryManager instance with the specified options:
-
-- `basePath`: The base path for storing data (default: `~/.infinite-context`)
-- `embeddingFunction`: A function that generates embeddings for text
-- `monitoringConfig`: Configuration for memory monitoring
-
-#### Methods
-
-##### initialize
-
-```typescript
-async initialize(options: {
-  localStoragePath?: string;
-} = {}): Promise<void>
-```
-
-Initializes the memory manager:
-
-- `localStoragePath`: The path for local storage (default: `{basePath}/storage`)
-
-##### addStorageProvider
-
-```typescript
-addStorageProvider(provider: StorageProvider): boolean
-```
-
-Adds a storage provider:
-
-- `provider`: The storage provider to add
-
-##### getStorageProvider
-
-```typescript
-getStorageProvider(id: string): StorageProvider | undefined
-```
-
-Gets a storage provider by ID:
-
-- `id`: The ID of the provider to get
-
-##### removeStorageProvider
-
-```typescript
-removeStorageProvider(id: string): boolean
-```
-
-Removes a storage provider:
-
-- `id`: The ID of the provider to remove
-
-##### getStorageProviders
-
-```typescript
-getStorageProviders(): Map<string, StorageProvider>
-```
-
-Gets all storage providers.
-
-##### createBucket
-
-```typescript
-createBucket(config: Omit<BucketConfig, 'id'>): Bucket
-```
-
-Creates a new bucket:
-
-- `config`: The bucket configuration
-
-##### getBucket
-
-```typescript
-getBucket(id: string): Bucket | undefined
-```
-
-Gets a bucket by ID:
-
-- `id`: The ID of the bucket to get
-
-##### removeBucket
-
-```typescript
-removeBucket(id: string): boolean
-```
-
-Removes a bucket:
-
-- `id`: The ID of the bucket to remove
-
-##### getBuckets
-
-```typescript
-getBuckets(): Map<string, Bucket>
-```
-
-Gets all root buckets.
-
-##### storeChunk
-
-```typescript
-async storeChunk(
-  chunk: Chunk,
-  preferredTier: StorageTier = StorageTier.LOCAL
-): Promise<ChunkLocation>
-```
-
-Stores a chunk in the appropriate storage provider:
-
-- `chunk`: The chunk to store
-- `preferredTier`: The preferred storage tier (default: `StorageTier.LOCAL`)
-
-##### retrieveChunk
-
-```typescript
-async retrieveChunk(chunkId: string): Promise<Chunk>
-```
-
-Retrieves a chunk from its stored location:
-
-- `chunkId`: The ID of the chunk to retrieve
-
-##### createChunk
-
-```typescript
-async createChunk(
-  content: string,
-  metadata: Partial<Omit<Metadata, 'id' | 'timestamp'>>,
-  summarize: boolean = true
-): Promise<Chunk>
-```
-
-Creates a chunk from text content:
-
-- `content`: The text content
-- `metadata`: The chunk metadata
-- `summarize`: Whether to generate summaries for the chunk (default: `true`)
-
-##### findRelevantBuckets
-
-```typescript
-async findRelevantBuckets(
-  query: string | Vector,
-  k: number = 3
-): Promise<Array<{ bucket: Bucket, score: number }>>
-```
-
-Finds the most relevant buckets for a query:
-
-- `query`: The query text or vector
-- `k`: The number of buckets to return (default: `3`)
-
-##### addAlertHandler
-
-```typescript
-addAlertHandler(handler: (alert: MemoryAlert) => void): void
-```
-
-Adds a memory alert handler:
-
-- `handler`: The handler function to add
-
-##### removeAlertHandler
-
-```typescript
-removeAlertHandler(handler: (alert: MemoryAlert) => void): boolean
-```
-
-Removes a memory alert handler:
-
-- `handler`: The handler function to remove
-
-##### getMemoryAlerts
-
-```typescript
-getMemoryAlerts(includeAcknowledged: boolean = false): MemoryAlert[]
-```
-
-Gets all current memory alerts:
-
-- `includeAcknowledged`: Whether to include acknowledged alerts (default: `false`)
-
-##### acknowledgeMemoryAlert
-
-```typescript
-acknowledgeMemoryAlert(alertId: string): boolean
-```
-
-Acknowledges a memory alert:
-
-- `alertId`: The ID of the alert to acknowledge
-
-##### getMemoryStats
-
-```typescript
-async getMemoryStats(): Promise<any>
-```
-
-Gets memory usage statistics.
-
-##### startMemoryMonitoring
-
-```typescript
-startMemoryMonitoring(): void
-```
-
-Starts monitoring memory usage.
-
-##### stopMemoryMonitoring
-
-```typescript
-stopMemoryMonitoring(): void
-```
-
-Stops monitoring memory usage.
-
-### Bucket
-
-Organizes chunks into domains and hierarchies.
-
-#### Constructor
-
-```typescript
-constructor(config: BucketConfig, vectorStore?: VectorStore)
-```
-
-Creates a new Bucket instance:
-
-- `config`: The bucket configuration
-- `vectorStore`: Optional vector store to use (will create one if not provided)
-
-#### Methods
-
-##### getId
-
 ```typescript
-getId(): string
-```
-
-Gets the bucket ID.
-
-##### getName
-
-```typescript
-getName(): string
-```
-
-Gets the bucket name.
-
-##### getDomain
-
-```typescript
-getDomain(): string
-```
-
-Gets the bucket domain.
-
-##### getDescription
-
-```typescript
-getDescription(): string | undefined
-```
-
-Gets the bucket description.
-
-##### getParentId
-
-```typescript
-getParentId(): string | undefined
-```
-
-Gets the parent bucket ID.
-
-##### addChunk
-
-```typescript
-addChunk(chunk: Chunk): number
-```
-
-Adds a chunk to the bucket:
-
-- `chunk`: The chunk to add
-
-##### addChunks
-
-```typescript
-addChunks(chunks: Chunk[]): number[]
-```
-
-Adds multiple chunks to the bucket:
-
-- `chunks`: The chunks to add
-
-##### search
-
-```typescript
-search(queryVector: Vector, k: number = 10, recursive: boolean = true): SearchResult[]
-```
-
-Searches for chunks in the bucket:
-
-- `queryVector`: The query vector
-- `k`: The number of results to return (default: `10`)
-- `recursive`: Whether to search in sub-buckets (default: `true`)
-
-##### addSubBucket
-
-```typescript
-addSubBucket(config: Omit<BucketConfig, 'parentId'>): Bucket
-```
-
-Adds a sub-bucket:
-
-- `config`: The sub-bucket configuration
-
-##### getSubBucket
-
-```typescript
-getSubBucket(id: string): Bucket | undefined
-```
-
-Gets a sub-bucket by ID:
-
-- `id`: The sub-bucket ID
-
-##### removeSubBucket
-
-```typescript
-removeSubBucket(id: string): boolean
-```
-
-Removes a sub-bucket:
-
-- `id`: The sub-bucket ID
-
-##### getSubBuckets
-
-```typescript
-getSubBuckets(): Map<string, Bucket>
-```
-
-Gets all sub-buckets.
-
-##### getAllChunks
-
-```typescript
-getAllChunks(recursive: boolean = true): Chunk[]
-```
-
-Gets a flat array of all chunks in this bucket and optionally sub-buckets:
-
-- `recursive`: Whether to include chunks from sub-buckets (default: `true`)
-
-##### getChunkCount
-
-```typescript
-getChunkCount(recursive: boolean = true): number
-```
-
-Gets the total number of chunks in this bucket and optionally sub-buckets:
-
-- `recursive`: Whether to include chunks from sub-buckets (default: `true`)
-
-##### summarize
-
-```typescript
-summarize(maxChunks: number = 10): string
-```
-
-Generates a summary of this bucket's contents:
-
-- `maxChunks`: The maximum number of chunks to include in the summary (default: `10`)
-
-### VectorStore
-
-Handles storage and retrieval of vectors.
-
-#### Constructor
-
-```typescript
-constructor(
-  dimension: number = 1536,
-  metric: 'cosine' | 'euclidean' | 'dot' = 'cosine',
-  path?: string
-)
-```
-
-Creates a new VectorStore instance:
-
-- `dimension`: The dimensionality of vectors to be stored (default: `1536`)
-- `metric`: The distance metric to use (default: `'cosine'`)
-- `path`: Optional path for persistence
-
-#### Methods
-
-##### addChunk
-
-```typescript
-addChunk(chunk: Chunk): number
-```
-
-Adds a chunk to the vector store:
-
-- `chunk`: The chunk to add
-
-##### addChunks
-
-```typescript
-addChunks(chunks: Chunk[]): number[]
-```
-
-Adds multiple chunks to the vector store:
-
-- `chunks`: The chunks to add
-
-##### search
-
-```typescript
-search(queryVector: Vector, k: number = 10): SearchResult[]
-```
-
-Searches for chunks similar to the query vector:
-
-- `queryVector`: The query vector
-- `k`: The number of results to return (default: `10`)
-
-##### size
-
-```typescript
-size(): number
-```
-
-Gets the number of chunks in the store.
-
-##### save
-
-```typescript
-async save(path?: string): Promise<void>
-```
-
-Saves the vector store to files:
-
-- `path`: The base path to save to (optional)
-- Writes `<path>.json` with chunk payloads
-- Writes `<path>.index.json` with the persisted flat index artifact
-
-##### load
-
-```typescript
-async load(path?: string): Promise<void>
-```
-
-Loads the vector store from files:
-
-- `path`: The base path to load from (optional)
-- Reads `<path>.json` and validates chunk dimensions
-- Reads `<path>.index.json` when present; missing or incompatible flat index artifacts are rebuilt from chunks
-
-### IndexManager
-
-Manages persisted vector index artifacts. The first functional release supports exact flat indexes only. Approximate `IndexType.HNSW` and `IndexType.IVF` values are reserved for future use and are rejected by rebuild, merge, split, and memory-estimation paths rather than returning fake success.
-
-#### Supported operations
-
-```typescript
-rebuildIndex(chunks: Chunk[], params: IndexParams, outputPath: string): Promise<boolean>
-mergeIndices(indexPaths: string[], outputPath: string, params: IndexParams): Promise<boolean>
-splitIndex(indexPath: string, outputDir: string, numShards: number, params: IndexParams): Promise<boolean>
-```
-
-All three operations require `params.type` to be `IndexType.FLAT`. A successful rebuild writes a JSON artifact with schema metadata, index parameters, indexed entries, and chunks. Merge and split read and write those same artifacts so users can verify files changed instead of trusting a boolean return value alone.
-
-### MemoryMonitor
-
-Tracks memory usage across buckets and storage providers.
-
-#### Constructor
-
-```typescript
-constructor(config: Partial<MemoryMonitorConfig> = {})
-```
-
-Creates a new MemoryMonitor instance:
-
-- `config`: Configuration options
-
-#### Methods
-
-##### registerBuckets
-
-```typescript
-registerBuckets(buckets: Map<string, Bucket>): void
-```
-
-Registers buckets to monitor:
-
-- `buckets`: Map of bucket IDs to buckets
-
-##### registerProviders
-
-```typescript
-registerProviders(providers: Map<string, StorageProvider>): void
-```
-
-Registers storage providers to monitor:
-
-- `providers`: Map of provider IDs to providers
-
-##### startMonitoring
-
-```typescript
-startMonitoring(): void
-```
-
-Starts monitoring memory usage.
-
-##### stopMonitoring
-
-```typescript
-stopMonitoring(): void
-```
-
-Stops monitoring memory usage.
-
-##### getAlerts
-
-```typescript
-getAlerts(includeAcknowledged: boolean = false): MemoryAlert[]
-```
-
-Gets all current alerts:
-
-- `includeAcknowledged`: Whether to include acknowledged alerts (default: `false`)
-
-##### acknowledgeAlert
-
-```typescript
-acknowledgeAlert(alertId: string): boolean
-```
-
-Acknowledges an alert:
-
-- `alertId`: The ID of the alert to acknowledge
-
-##### getMemoryStats
-
-```typescript
-async getMemoryStats(): Promise<{
-  bucketStats: Array<{ id: string, name: string, domain: string, chunkCount: number, estimatedSizeMB: number }>;
-  providerStats: Array<{ id: string, name: string, tier: StorageTier, quota: StorageQuota, usagePercent: number }>;
-  domainStats: Array<{ domain: string, chunkCount: number, estimatedSizeMB: number }>;
-  totalStats: { chunkCount: number, estimatedSizeMB: number, availableStorageMB: number };
-}>
-```
-
-Gets memory usage statistics.
+import { InfiniteContext, OpenAI } from '@ototao/infinite-context';
 
-## Storage Providers
-
-### StorageProvider
-
-Interface for storage providers.
-
-#### Methods
-
-##### getId
-
-```typescript
-getId(): string
+const context = new InfiniteContext({ openai: new OpenAI() });
+await context.initialize();
 ```
 
-Gets the unique ID of this storage provider.
+| Constructor option | Meaning |
+| --- | --- |
+| `basePath` | Directory of the store. Default `~/.infinite-context` |
+| `openai` | OpenAI client, used for embeddings and for summaries on request |
+| `embeddingFunction` | `(text) => Promise<number[]>`. Takes precedence over `openai` |
+| `llmClient` | OpenAI-compatible chat client for `summarize()` and for imports with `generateSummaries`. Takes precedence over `openai` |
+| `embeddingModel` | Default `text-embedding-3-small` |
+| `llmModel` | Chat model used with that client. Default `gpt-3.5-turbo` |
+| `summarizerOptions` | `{ timeoutMs, maxInputLength, onFallback }`, see [SummarizationEngine](#summarizationengine) |
+| `memoryExtractor` | Decides how prompts and outputs are filed, see [Extending](EXTENDING.md#memory-extractors) |
+| `categorizerOptions` | `{ cacheSize, cacheExpiration, enableLearning, defaultThresholds }`, see [Categorization](CATEGORIZATION.md) |
+| `profileMemory` | Profile privacy settings. When given, they replace the ones saved with the store |
+| `googleDriveCredentials` | Connects Google Drive during `initialize()` |
+| `storageProviders` | More providers to connect during `initialize()` |
 
-##### getName
+### Lifecycle
 
-```typescript
-getName(): string
-```
+- **`initialize(options?)`** opens the store. Rejects, changing nothing, if an option is invalid, the store is damaged, was written by a newer version or has lost its storage folder, or a requested provider cannot be connected. It can then be called again. Options:
+  - `googleDriveCredentials`, and `addGoogleDrive: false` to leave Drive out
+  - `enableMemoryMonitoring` starts the timer. `memoryMonitoringConfig` also applies without it, to `checkMemory()`
+  - `initializeCategorizer` (default: whether embeddings are available), `categorizerOptions`
+- **`flush()`** resolves when every change so far is on disk. Rejects if one is not, for example while an erasure waits for an unavailable provider.
+- **`shutdown()`** flushes, stops monitoring and disconnects storage. The instance cannot be used afterwards.
+- **`addStorageProvider(provider)`** connects and adds a provider, and restores memories it already holds.
+- **`getUnhealthyChunks()`** lists memories that cannot be read now, and why: their provider is offline, or their file is missing or damaged. Nothing else shows them, but erasures reach them.
+- **`getMemoryManager()`** returns the [MemoryManager](#memorymanager). Do not keep it: recovery replaces it.
 
-Gets the name of this storage provider.
+### Storing
 
-##### getTier
+Both methods resolve to the ID of the new memory once its content is stored.
 
 ```typescript
-getTier(): StorageTier
+await context.storeContent(text, { bucketName: 'notes', bucketDomain: 'work' });
+await context.storePromptAndOutput(prompt, output, { userId: 'user-1' });
 ```
 
-Gets the storage tier of this provider.
+`storeContent` uses the first bucket that was given that name and domain, or creates it. Traces, and buckets named after a prompt or by a memory extractor, are not used. The defaults are `default` and `general`. `storePromptAndOutput` picks the bucket itself, or uses `overrideBucket: { name, domain }` and learns from it. Both take:
 
-##### isConnected
-
-```typescript
-isConnected(): Promise<boolean>
-```
+| Option | Meaning |
+| --- | --- |
+| `metadata` | Stored with the memory, e.g. `{ source, tags }` |
+| `userId` | Recorded, so that memories can be listed, exported and erased by user |
+| `episodeId`, `traceId` | Recorded; a trace groups episodes in hierarchical retrieval |
+| `retentionPolicy` | `transient`, `standard`, `archive` or `legal_hold`. Only `legal_hold` changes behaviour: it protects from erasure |
+| `expiresAt` | ISO time after which the memory, and the profile extracted from it, are no longer returned |
+| `sensitivity` | `public`, `internal`, `confidential` or `restricted`. A label to filter by, not an access control |
+| `summarize` | Keep a summary with the memory, extracted from its text without a model. Default true |
+| `preferredTier` | Storage tier to try first. Default `StorageTier.LOCAL` |
+| `extractProfile` | Also extract a [user profile](#profiles) from what the user wrote: only what they state about themselves, not questions or quotations. Default false |
 
-Checks if this provider is connected and available.
+Independently of `extractProfile`, `storePromptAndOutput` records the attributes its memory extractor returns in the memory itself, under `metadata.extractedMemory`. The built-in extractor finds the name and preferences the user states. The [profile privacy settings](#profiles) apply to them.
 
-##### connect
+### Retrieving
 
 ```typescript
-connect(): Promise<boolean>
+const results = await context.retrieveContent('launch date', { maxResults: 5, minScore: 0.3 });
 ```
 
-Connects to the storage provider.
+Resolves to `{ chunk, score }[]`, best first. Chunks are copies.
 
-##### disconnect
+| Option | Meaning |
+| --- | --- |
+| `bucketName`, `bucketDomain` | Only search matching buckets, at any depth, and everything below them |
+| `maxResults` | Default 10 |
+| `minScore` | Default 0.7, which is strict for many models: `text-embedding-3-small` scores related texts around 0.3 to 0.6 |
+| `retrievalMode` | `flat` searches everything, `hierarchical` narrows down by domain, category and trace. Ignored with a bucket filter |
+| `hierarchicalOptions` | `domainK`, `categoryK`, `traceK`, `episodeK` |
+| `includeProfiles`, `userId`, `maxProfileSnippets` | Attach matching profile snippets of that user. Without `userId`, only of profiles stored without one. `userId` does **not** filter the memories |
 
-```typescript
-disconnect(): Promise<void>
-```
+- **`assembleAgentContext(query, options?)`** resolves to `{ contentResults, profileSnippets }`.
+- **`recordMemoryFeedback(chunkId, 'approve' | 'neutral' | 'rebut')`** raises or lowers a memory's weight in ranking.
+- **`summarize(text, { levels })`** resolves to one string per level, 1 (default) to 3.
+- **`updateCategorizer()`** makes the categorizer pick up current buckets.
 
-Disconnects from the storage provider.
+### Governance
 
-##### store
+A `MemoryQuery` selects by `userId`, `domain`, `bucket` or `bucketName` (a name), `bucketId`, `tag`, `tags` (all of them) and `sensitivity`. All given fields must match, and `{}` matches everything. A bucket filter includes the buckets below it. Hand-written facts have no bucket ID, so `bucketId` never matches them.
 
-```typescript
-store(data: Buffer | string, metadata?: Record<string, unknown>): Promise<ChunkLocation>
-```
+- **`listMemories(query?)`** returns `{ chunks, profileMemories, userProfiles }`. Expired and deleted ones need `includeExpired`, `includeDeleted`.
+- **`redactMemories(query, reason?, options?)`** and **`deleteMemories(query, reason?, options?)`** erase content, expired memories included, and return `{ matched, changed, held? }`. They reject a filter that is present but empty, or unknown. `options.overrideLegalHold` includes memories on legal hold. In a store written before the changes in the [changelog](../CHANGELOG.md), a memory that has not been readable since is counted as `held` if it may match. The change applies at once; await `flush()` for storage.
+- **`purgeExpired(reason?)`** deletes the content of what has expired, profiles included.
+- **`exportMemories(query?)`** returns what `listMemories` does, and leaves a receipt. It rejects the same filters as an erasure.
+- **`getGovernanceReceipts()`**, **`verifyGovernanceReceipts()`** (→ `{ valid, brokenIndex, count }`) and **`getSigningJwks()`** (public keys for others to verify with). See [ADR 0002](adr/0002-governance-receipts.md) for what receipts prove.
 
-Stores data in the provider:
+Extracted user profiles are only matched by queries for everything or for a user, not by queries for a domain, bucket, tag or sensitivity. See [ADR 0001](adr/0001-profile-memory-governance.md).
 
-- `data`: The data to store
-- `metadata`: Optional metadata to associate with the data
+### Profiles
 
-##### retrieve
+- **`upsertProfileMemory({ userId, domain, key, value, … })`** stores a fact and returns it with its `id`. Pass that `id` to replace it; without one a new fact is added. The value of a fact on legal hold cannot be replaced.
+- **`getUserProfileMemories(userId?)`** returns profiles extracted from episodes, of all users if none is given.
+- **`deleteUserProfileMemory({ profileId } | { userId })`** resolves to the number removed.
+- **`setProfilePrivacy(settings)`**, **`getProfilePrivacy()`**: `enabled: false` stops extraction and hides existing profiles. What is stored can still be listed, exported and erased with the [governance](#governance) methods. `disabledFields` (`preferences`, `interests`, `emotionalState`, `behavioralPatterns`) and `disabledFieldKeys` do so for parts of them.
 
-```typescript
-retrieve(location: ChunkLocation): Promise<Buffer>
-```
+### Backup and recovery
 
-Retrieves data from the provider:
+- **`createBackup({ backupPath, maxBackups, includeBuckets, excludeBuckets })`** backs up to `<basePath>/backups` unless told otherwise, and resolves to the backup's metadata.
+- **`recoverFromBackup({ backupId, backupPath, overwriteExisting, keepReplacedData })`** replaces the store with a backup, by default the one `findLatestBackup()` names, after checking all its hashes. It throws if that fails, leaving the store as it was, unless the error says that the backup was recovered but the store could not be opened. A store that holds data is only replaced with `overwriteExisting: true`. Everything stored since is then removed, memories on legal hold included, also from local providers added after the backup; if the folder of one is unavailable, once it is back. It refuses if the folder of a provider that is in the backup or configured on the instance is missing. In a folder outside the store it only removes what this store kept there, and it leaves such a folder alone, with a warning, if the provider is given another one. A copy of a store shares these folders with the original, so what is erased in one is gone from both; recovering a backup of the original into the copy is refused while they do. Content held by other providers is not deleted there. `localStoragePath` and `localStoragePaths` (provider ID to folder) default to the providers configured on the instance. Another folder than the one the instance reads is refused.
+- **`findLatestBackup(backupPath?)`** resolves to the newest readable backup of this store. Newer ones that cannot be read are reported to the error handler.
+- **`listBackups(backupPath?)`** and **`deleteBackup(backupId, backupPath?)`**.
 
-- `location`: The location to retrieve data from
+Backups contain private signing keys, are not encrypted, and still hold content erased after they were made. Content held by other providers is not included (`stats.externalChunks`).
 
-##### exists
+### Import and export
 
-```typescript
-exists(location: ChunkLocation): Promise<boolean>
-```
+- **`exportChunks(chunks, { outputPath, format, compress, includeEmbeddings, includeSummaries, bucketName, bucketDomain, filter, includeDeleted })`**. Formats are `json`, `jsonl` and `csv`, inferred from the file name. A name ending in `.gz` is compressed unless `compress` is false. Embeddings and summaries are included by default. Unlike `exportMemories`, it leaves no receipt.
+- **`importChunks({ inputPath, onConflict, dryRun, bucketName, bucketDomain, generateEmbeddings, generateSummaries, reviveErased, allowHashMismatch, … })`** resolves to the counts and the reason for every record not imported.
+  - `onConflict`: `skip` (default), `replace` or `new-id`
+  - `dryRun` checks the file without storing anything
+  - erased IDs are skipped unless `reviveErased` is set, and memories on legal hold are never replaced, also while the provider that holds them is offline
 
-Checks if data exists at the given location:
+### Monitoring
 
-- `location`: The location to check
+`getMemoryStats()`, `checkMemory()`, `getMemoryAlerts(includeAcknowledged?)`, `acknowledgeMemoryAlert(id)` and `addMemoryAlertHandler(handler)`. See [Memory monitoring](MEMORY_MONITORING.md).
 
-##### delete
+### Integrity and index files
 
-```typescript
-delete(location: ChunkLocation): Promise<boolean>
-```
+Stored content is verified whenever it is loaded. These are for your own checks and files:
 
-Deletes data from the provider:
+- **`verifyChunkIntegrity(chunk, storedHash?)`** resolves to `{ isValid, errors }`; **`repairChunk(chunk, result)`** to a repaired copy, or null if the content itself is damaged. Hashes detect corruption, not a deliberate change by someone who can also change the hash.
+- **`rebuildIndex(chunks, params, outputPath)`** writes a standalone flat or HNSW index file. An HNSW file can miss matches when it holds hundreds of identical embeddings; use a flat one for such data. **`getOptimalIndexParams`**, **`estimateIndexMemoryUsage`** and **`optimizeIndex`** help choose parameters. The exported `indexManager` can merge, split, load and search such files. Searches in the store do not use them.
 
-- `location`: The location to delete data from
+## MemoryManager
 
-##### getQuota
+Owns one store and does everything above except categorization, extraction of profiles, backup and import. Use it for direct access to buckets and providers, or on its own:
 
 ```typescript
-getQuota(): Promise<StorageQuota>
-```
-
-Gets the current storage quota and usage.
-
-### LocalStorageProvider
+import { MemoryManager } from '@ototao/infinite-context';
 
-Storage provider that uses the local filesystem.
+const manager = new MemoryManager({ basePath: './memory', embeddingFunction });
+await manager.initialize();
 
-#### Constructor
+const bucket = manager.createBucket({ name: 'notes', domain: 'work' });
+const chunk = await manager.createChunk('Some text', { source: 'import', tags: [] });
+await manager.addAndStoreChunk(bucket, chunk);
 
-```typescript
-constructor(
-  basePath: string,
-  options?: {
-    id?: string;
-    name?: string;
-    maxSizeBytes?: number;
-  }
-)
+const { results } = await manager.searchMemory('text', { mode: 'flat', k: 5 });
+await manager.shutdown();
 ```
 
-Creates a new LocalStorageProvider instance:
+- **Buckets**: `createBucket`, `getBucket(id)` at any depth, `getBuckets()` (roots), `removeBucket(id)`, which erases everything below it, leaves a receipt and throws if it contains a legal hold. A bucket ID can be used once per store.
+- **Chunks**: `createChunk`, `addAndStoreChunk(bucket, chunk, tier?)`, `storeChunk(chunk, tier?)` to save an edited chunk, `retrieveChunk(id)`, `findChunk(id)`, `getAllChunks()`, `getUnhealthyChunks()`. A chunk given to `bucket.addChunk` directly is stored in the background, and `flush()` rejects if that failed. An ID added to a second bucket moves there. An erased chunk cannot be stored again under its ID, nor an erased profile. A copy added before `initialize()` of a chunk that the store has erased, or holds in another version on legal hold, is dropped with a warning. So is a fact given before `initialize()` for one on legal hold.
+- **Search**: `searchMemory`, `flatSearchMemory`, `searchBuckets`, `findRelevantBuckets`, `embed`, `embedQuery`.
+- **Monitoring**: `configureMemoryMonitoring(config)`, `startMemoryMonitoring(config?)`, `stopMemoryMonitoring()`, `addAlertHandler`, `removeAlertHandler`.
+- **Providers**: `attachStorageProvider(provider)` connects first, `addStorageProvider(provider)` expects a connected one. `getStorageProvider(s)`, `removeStorageProvider(id)`.
+- **Receipts**: `verifyGovernanceReceipt(receipt)`, `rotateSigningKey()`, `getSigningPublicJwk()`, and `matchesErasedContent(receipt, id, content)` to check whether an erased record had a certain content.
 
-- `basePath`: The base path to store data in
-- `options.id`: The unique ID of this provider (default: `'local'`)
-- `options.name`: The name of this provider (default: `'Local Filesystem'`)
-- `options.maxSizeBytes`: The maximum size in bytes this provider can store (default: `5 GB`)
+## Bucket and VectorStore
 
-### GoogleDriveProvider
+A `Bucket` has a name, a domain, chunks and sub-buckets: `addChunk(s)`, `updateChunk`, `removeChunk`, `search(vector, k, recursive)`, `addSubBucket`, `addExistingSubBucket` (moves a bucket within its store), `getSubBuckets`, `removeSubBucket`, `getAllChunks`, `getChunkCount`. Changes to buckets of a manager are persisted by it. A change that would lose content on legal hold, or bring back erased content, throws. So does any change after `shutdown()`.
 
-Storage provider that uses Google Drive.
+`VectorStore(dimension?, metric?, path?)` is exact in-memory search with `cosine` (default), `euclidean` or `dot`, usable on its own. Without a dimension it adopts that of the first embedding. `save(path)` writes `<path>.json` and `<path>.index.json`, and `load(path)` reads them.
 
-#### Constructor
+## SummarizationEngine
 
 ```typescript
-constructor(
-  credentials: {
-    clientId: string;
-    clientSecret: string;
-    redirectUri: string;
-    refreshToken: string;
-  },
-  options?: {
-    id?: string;
-    name?: string;
-    folderId?: string;
-  }
-)
-```
-
-Creates a new GoogleDriveProvider instance:
-
-- `credentials`: OAuth credentials for Google Drive
-- `options.id`: The unique ID of this provider (default: `'gdrive'`)
-- `options.name`: The name of this provider (default: `'Google Drive'`)
-- `options.folderId`: The ID of the folder to store data in (will create one if not provided)
+import { SummarizationEngine } from '@ototao/infinite-context';
 
-## Summarization
-
-### SummarizationEngine
-
-Generates summaries of text at different levels of detail.
-
-#### Constructor
-
-```typescript
-constructor(llmClient: any = null)
+const engine = new SummarizationEngine(llmClient, { model: 'gpt-4o-mini', timeoutMs: 30_000 });
+const summaries = await engine.summarize(text, 3); // one per level: { level, content, concepts }
 ```
 
-Creates a new SummarizationEngine instance:
+Levels are 1 (one or two sentences), 2 (a paragraph) and 3 (detailed). A level whose LLM request fails or times out is extracted from the text instead, marked `fallback: true` and reported to `onFallback`. Without a client everything is extracted. Blank text gives `[]`, and levels outside 1 to 3 throw a `RangeError`. Text beyond `maxInputLength` (48,000 characters) loses its middle.
 
-- `llmClient`: An optional LLM client for generating summaries
+`extractConcepts(text)` and `findRelationships(summaries)` are also available.
 
-#### Methods
+## Storage providers
 
-##### summarize
+- **`LocalStorageProvider(basePath, { id, name, maxSizeBytes })`**: one private file per object, 5 GB unless `maxSizeBytes` says otherwise.
+- **`GoogleDriveProvider(credentials, { id, name, folderId, folderName, createClient })`**: needs the optional `googleapis` package and the `drive.file` scope.
 
-```typescript
-async summarize(text: string, levels: number = 3): Promise<ChunkSummary[]>
-```
+`connect()` resolves to false on failure, with the reason in `getLastError()`. To write your own, see [Extending](EXTENDING.md#storage-providers).
 
-Generates summaries for a text at different levels of detail:
+## Errors
 
-- `text`: The text to summarize
-- `levels`: The number of summary levels to generate (default: `3`)
+Errors with a known cause extend `InfiniteContextError` and carry `name`, `code`, `details`, `recoverable` and `cause`. Listeners also get `recoverable` ones, which did not stop the operation, such as a damaged backup that was skipped.
 
-##### extractConcepts
+Problems in background work go to stderr by default. Nothing is written to log files unless you ask:
 
 ```typescript
-async extractConcepts(text: string): Promise<string[]>
-```
-
-Extracts key concepts from text:
-
-- `text`: The text to extract concepts from
+import { errorHandler } from '@ototao/infinite-context';
 
-##### findRelationships
-
-```typescript
-async findRelationships(summaries: Array<{ id: string, summary: ChunkSummary }>): Promise<Map<string, string[]>>
+errorHandler.configure({ logDirectory: './logs', level: 'error', console: false });
+errorHandler.addErrorListener((error) => report(error.code));
 ```
-
-Finds relationships between chunks based on their summaries and concepts:
-
-- `summaries`: An array of chunk summaries
 
 ## Types
 
-### StorageTier
-
-Enum representing different storage tiers:
-
-```typescript
-enum StorageTier {
-  MEMORY = 0,
-  LOCAL = 1,
-  CLOUD = 2,
-  PLATFORM = 3,
-  EXTENDED = 4
-}
-```
-
-### Vector
-
-Type alias for a vector:
-
-```typescript
-type Vector = number[];
-```
-
-### Metadata
-
-Interface for chunk metadata:
-
-```typescript
-interface Metadata {
-  id: string;
-  domain: string;
-  timestamp: string;
-  source: string;
-  tags: string[];
-  [key: string]: unknown;
-}
-```
-
-### ChunkSummary
-
-Interface for chunk summaries:
-
-```typescript
-interface ChunkSummary {
-  level: number;
-  content: string;
-  concepts: string[];
-}
-```
-
-### Chunk
-
-Interface for chunks:
+The central one is the chunk:
 
 ```typescript
 interface Chunk {
   id: string;
   content: string;
-  embedding: Vector;
-  metadata: Metadata;
-  summaries: ChunkSummary[];
+  embedding: number[];
+  metadata: Metadata;       // domain, timestamp, source, tags, userId, bucketId, … and your own fields
+  summaries: ChunkSummary[]; // { level, content, concepts, fallback? }
+  memory?: MemoryMetadata;   // weight, access count and decay, used in ranking
 }
 ```
 
-### SearchResult
-
-Interface for search results:
-
-```typescript
-interface SearchResult {
-  chunk: Chunk;
-  score: number;
-}
-```
-
-### StorageQuota
-
-Interface for storage quotas:
-
-```typescript
-interface StorageQuota {
-  used: number;
-  total: number;
-  available: number;
-}
-```
-
-### ChunkLocation
-
-Interface for chunk locations:
-
-```typescript
-interface ChunkLocation {
-  providerId: string;
-  key: string;
-}
-```
-
-### BucketConfig
-
-Interface for bucket configurations:
-
-```typescript
-interface BucketConfig {
-  id: string;
-  name: string;
-  domain: string;
-  description?: string;
-  parentId?: string;
-}
-```
-
-### MemoryAlert
-
-Interface for memory alerts:
-
-```typescript
-interface MemoryAlert {
-  id: string;
-  type: 'bucket-size' | 'provider-capacity' | 'domain-growth' | 'system';
-  severity: 'info' | 'warning' | 'critical';
-  message: string;
-  details: Record<string, any>;
-  timestamp: string;
-  acknowledged: boolean;
-}
-```
-
-### MemoryMonitorConfig
-
-Interface for memory monitoring configuration:
-
-```typescript
-interface MemoryMonitorConfig {
-  bucketSizeThresholdMB: number;
-  providerCapacityThresholdPercent: number;
-  domainGrowthThresholdPercent: number;
-  monitoringIntervalMs: number;
-  alertCallback?: (alert: MemoryAlert) => void;
-}
+`metadata.deletionStatus` is `active`, `redacted` or `deleted`. See [`src/core/types.ts`](../src/core/types.ts) for the rest.

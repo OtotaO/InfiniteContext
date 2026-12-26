@@ -1,573 +1,168 @@
 # InfiniteContext
 
-An extensible memory architecture providing virtually unlimited context for AI systems.
+Long-term memory for AI systems: store text, find it again by meaning, and erase it for real when asked.
 
-## Overview
+InfiniteContext is a TypeScript library and command line. It keeps memories in a hierarchy of buckets, on local disk or other storage, and searches them with embeddings from OpenAI or any function you supply.
 
-InfiniteContext is a TypeScript library that provides a structured way to store, organize, and retrieve large amounts of contextual information across different storage tiers. It's designed to solve the context limitation problem for AI systems by creating a robust, hierarchical memory architecture that seamlessly scales from local to cloud storage.
+**Status: pre-release (0.1).** Everything runs in one process that holds the whole index in memory, and only one process may use a store at a time. Content is stored unencrypted, in files readable by their owner only.
 
-## Key Features
+## Features
 
-- **Hierarchical Bucket System**: Organize information by domain and topic in a hierarchical structure
-- **Automatic Categorization**: Intelligently categorize prompts and outputs into appropriate buckets
-- **Tiered Storage Architecture**: Use different storage providers from local disk to cloud services
-- **Vector-Based Retrieval**: Efficient semantic search across all stored information
-- **Multi-Level Summarization**: Automatic generation of summaries at different levels of abstraction
-- **Extensible Storage**: Add custom storage providers to integrate with any system
-- **OpenAI Integration**: Ready-to-use integration with OpenAI for embeddings and summarization
-- **Robust Error Handling**: Comprehensive error handling with custom error types and recovery mechanisms
-- **Data Integrity**: Verification and repair of data integrity to prevent corruption
-- **Backup & Recovery**: Automated backup and recovery of stored data
-- **Data Portability**: Export and import data in various formats (JSON, JSONL, CSV)
-- **Flat Vector Index Artifacts**: Exact, persisted vector indices for rebuild, merge, split, save, and load workflows
-- **Transaction Management**: Atomic operations with rollback capability
+- **Semantic retrieval**: flat or hierarchical (domain → category → trace → episode), exact for small stores and approximate (HNSW) from 2,000 memories. "Notes without X" ranks away from X.
+- **Automatic categorization** of prompts and outputs, which learns from corrections.
+- **Governance**: redact, delete, export and list by user, domain, bucket, tag or sensitivity; legal hold and expiry; signed, tamper-evident receipts.
+- **User profiles**: hand-written facts and facts extracted from what a user said, with privacy settings.
+- **Storage providers**: local filesystem and Google Drive built in; add your own.
+- **Summaries** at three levels of detail on request, by an LLM or extractively without one.
+- **Backup and recovery**, import and export (JSON, JSONL, CSV), integrity checks, usage monitoring.
 
 ## Installation
 
-Not yet published to npm. Install from source:
+Requires Node.js 20 or newer. Not yet published to npm, so install from source:
 
 ```bash
-git clone https://github.com/OtotaO/InfiniteContext.git && cd InfiniteContext && npm install && npm run build
+git clone https://github.com/OtotaO/InfiniteContext.git
+cd InfiniteContext
+npm install
+npm run build
 ```
 
-Once published, `npm install @ototao/infinite-context` will work. Note: the unscoped package `infinite-context` on npm is unrelated to this project.
+The unscoped package `infinite-context` on npm is unrelated to this project.
 
-## Basic Usage
+Two dependencies are optional. Without `hnswlib-node` (a native module) all searches are exact. `googleapis` is only needed for Google Drive.
+
+## Basic usage
+
+```typescript
+import { InfiniteContext, OpenAI } from '@ototao/infinite-context';
+
+const context = new InfiniteContext({
+  openai: new OpenAI({ apiKey: process.env.OPENAI_API_KEY }),
+});
+await context.initialize();
+
+await context.storeContent('The launch review is on Thursday at ten.', {
+  bucketName: 'meetings',
+  bucketDomain: 'work',
+  userId: 'user-1',
+  metadata: { tags: ['launch'] },
+});
+
+// text-embedding-3-small scores related texts around 0.3 to 0.6.
+const results = await context.retrieveContent('When do we review the launch?', { minScore: 0.3 });
+for (const { chunk, score } of results) {
+  console.log(score.toFixed(2), chunk.content);
+}
+
+await context.shutdown();
+```
+
+Writes happen in the background. `flush()` resolves when everything so far is on disk, and rejects if something is not. Call `shutdown()` before exiting.
+
+### Without OpenAI
 
 ```typescript
 import { InfiniteContext } from '@ototao/infinite-context';
-import { OpenAI } from 'openai';
 
-// Create an OpenAI client for embeddings and summarization
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY
-});
-
-// Initialize the system
 const context = new InfiniteContext({
-  openai,
-  embeddingModel: 'text-embedding-3-small'
+  basePath: './memory',
+  embeddingFunction: async (text) => myModel.embed(text), // returns number[]
 });
-
-await context.initialize();
-
-// Store content in a bucket
-const chunkId = await context.storeContent(
-  'InfiniteContext provides virtually unlimited memory for AI systems through distributed storage.',
-  {
-    bucketName: 'documentation',
-    bucketDomain: 'product',
-    metadata: {
-      source: 'readme',
-      tags: ['documentation', 'overview']
-    }
-  }
-);
-
-// Retrieve relevant content
-const results = await context.retrieveContent('How does InfiniteContext work?');
-
-for (const { chunk, score } of results) {
-  console.log(`Score: ${score.toFixed(3)}`);
-  console.log(`Content: ${chunk.content}`);
-}
-
-// Generate summaries
-const summaries = await context.summarize(longText, { levels: 3 });
 ```
 
-## Architecture
+`llmClient` likewise accepts any client with OpenAI's `chat.completions.create`. It writes the summaries of `context.summarize()`; those kept with a stored memory are always extracted from its text.
 
-The system is designed with a modular architecture:
-
-```mermaid
-graph TD
-    A[User Input] --> B[Context Manager]
-    B --> C[Memory Router]
-    C --> D[Local Storage]
-    C --> E[Cloud Storage]
-    C --> F[External Platforms]
-    D --> G[Vector Store]
-    E --> G
-    F --> G
-    G --> H[Retrieval Engine]
-    H --> I[Response Generator]
-    I --> J[User Output]
-    K[Summarization Engine] --> G
-    B --> K
-    
-    %% Categorization system
-    R[Prompt Categorizer] --> B
-    R --> S[Keyword Strategy]
-    R --> T[Vector Strategy]
-    R --> U[Adaptive Strategy]
-    V[Category Cache] -.-> R
-    
-    %% Other utilities
-    L[Error Handler] -.-> B
-    M[Transaction Manager] -.-> C
-    N[Integrity Verifier] -.-> G
-    O[Backup Manager] -.-> C
-    P[Data Portability] -.-> C
-    Q[Index Manager] -.-> G
-```
-
-### Core Components
-
-- **MemoryManager**: The main entry point that coordinates all components
-- **Bucket**: Organizes chunks into domains and hierarchies
-- **VectorStore**: Handles storage and retrieval of embeddings
-- **StorageProvider**: Interface for different storage systems
-- **SummarizationEngine**: Generates summaries at different levels
-- **PromptCategorizer**: Automatically categorizes prompts and outputs into appropriate buckets
-
-### Utility Components
-
-- **ErrorHandler**: Comprehensive error handling with custom error types
-- **TransactionManager**: Atomic operations with rollback capability
-- **IntegrityVerifier**: Verification and repair of data integrity
-- **BackupManager**: Automated backup and recovery of stored data
-- **DataPortability**: Export and import data in various formats
-- **IndexManager**: Exact flat-index artifact management; approximate HNSW/IVF backends are reserved for a future release and fail explicitly if requested
-
-
-## Vector Index Support
-
-InfiniteContext's first functional release does **not** support approximate vector indexing. The built-in `VectorStore` performs exact in-memory search and persists two files when saved:
-
-- `<path>.json` for chunk payloads
-- `<path>.index.json` for a real flat index artifact containing indexed ids, positions, embeddings, and chunks
-
-`IndexManager` supports exact flat index rebuild, merge, split, save, and load artifact workflows. `IndexType.HNSW` and `IndexType.IVF` remain reserved enum values for future backends; operations using those types return `false` or throw through validation paths instead of reporting fake success.
-
-For a quantified comparison of exact flat search against an approximate HNSW index (recall@k and p50/p95 latency at 1k/10k/100k synthetic vectors), see [`docs/retrieval-benchmark.md`](docs/retrieval-benchmark.md). Run it with `npm run bench:retrieval`.
-
-## Storage Providers
-
-InfiniteContext comes with built-in providers:
-
-- **LocalStorageProvider**: Uses the local filesystem
-- **GoogleDriveProvider**: Stores data in Google Drive
-
-You can add custom providers by implementing the `StorageProvider` interface.
-
-## Advanced Features
-
-### Google Drive Integration
+### Erasing memories
 
 ```typescript
-const context = new InfiniteContext({
-  openai,
-  embeddingModel: 'text-embedding-3-small'
-});
+context.deleteMemories({ userId: 'user-1' }, 'user request');
+await context.flush(); // the content is now gone from storage
 
+const { valid } = context.verifyGovernanceReceipts();
+```
+
+- `redactMemories` erases content and keeps a visible marker; `deleteMemories` also hides the marker.
+- `{}` matches everything. A filter that is present but empty (`{ userId: undefined }`) is rejected, so a missing value cannot erase the whole store.
+- Memories with `retentionPolicy: 'legal_hold'` are kept and reported as `held`, unless you pass `{ overrideLegalHold: true }`.
+- If storage is unavailable, `flush()` rejects. The erasure is recorded and completed later, also after a restart, and the original is never loaded again.
+- **Backups and exports are separate copies.** An erasure does not reach them: delete them yourself (`deleteBackup`).
+
+Expired memories are no longer returned, but stay stored until `purgeExpired()`.
+
+### Prompts and outputs
+
+```typescript
+await context.storePromptAndOutput(prompt, output, { userId: 'user-1', traceId: 'thread-7' });
+
+// File it elsewhere, and teach the categorizer.
+await context.storePromptAndOutput(prompt, output, {
+  overrideBucket: { name: 'visualization', domain: 'data' },
+});
+```
+
+See [Categorization](docs/CATEGORIZATION.md).
+
+### Google Drive
+
+```typescript
 await context.initialize({
-  addGoogleDrive: true,
-  googleDriveCredentials: {
-    clientId: process.env.GOOGLE_CLIENT_ID!,
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
-    redirectUri: 'http://localhost:3000/oauth2callback',
-    refreshToken: process.env.GOOGLE_REFRESH_TOKEN!
-  }
+  googleDriveCredentials: { clientId, clientSecret, redirectUri, refreshToken },
 });
+await context.storeContent(text, { preferredTier: StorageTier.CLOUD });
 ```
 
-### Custom Embedding Function
+`initialize()` rejects if Drive cannot be connected. How to get the credentials is described in the [macOS guide](docs/SETUP_MACOS.md#google-drive-integration) and works the same elsewhere.
+
+### Backup and recovery
 
 ```typescript
-const context = new InfiniteContext({
-  basePath: './custom-storage',
-  embeddingFunction: async (text) => {
-    // Your custom embedding implementation
-    // Must return a Vector (number[])
-  }
-});
+const backup = await context.createBackup({ maxBackups: 5 }); // in <basePath>/backups
+
+// Replace the store with the backup. Refused without overwriteExisting if it holds data.
+await context.recoverFromBackup({ backupId: backup.id, overwriteExisting: true });
 ```
 
-### Backup and Recovery
+Backups are unencrypted, include the private keys that sign receipts, and cover local content only: memories held by other providers are counted in `stats.externalChunks`, not copied.
+
+### Import and export
 
 ```typescript
-// Create a backup of all data
-const backup = await context.createBackup({
-  includeVectorStores: true,
-  maxBackups: 5 // Keep only the 5 most recent backups
-});
+const { chunks } = context.exportMemories({ domain: 'work' }); // leaves a receipt
+await context.exportChunks(chunks, { outputPath: './work.jsonl', compress: true });
 
-console.log(`Backup created: ${backup.id}`);
-
-// List available backups
-const backups = await context.listBackups();
-console.log(`Available backups: ${backups.length}`);
-
-// Recover from a backup
-const recovered = await context.recoverFromBackup({
-  backupId: backups[0].id,
-  overwriteExisting: false
-});
-
-if (recovered) {
-  console.log('Recovery successful');
-}
+const result = await context.importChunks({ inputPath: './work.jsonl.gz' });
+console.log(result.succeeded, result.skipped, result.failed);
 ```
 
-### Data Portability
+Exports carry a hash per memory, which the import checks. Memories already in the store are skipped unless `onConflict` says otherwise, and erased ones stay erased.
 
-```typescript
-// Export chunks to a file
-const exportResult = await context.exportChunks(chunks, {
-  format: 'json',
-  outputPath: './export/data.json',
-  compress: true,
-  includeEmbeddings: true
-});
-
-console.log(`Exported ${exportResult.count} chunks to ${exportResult.path}`);
-
-// Import chunks from a file
-const importResult = await context.importChunks({
-  inputPath: './export/data.json.gz',
-  bucketName: 'imported',
-  bucketDomain: 'external',
-  decompress: true
-});
-
-console.log(`Imported ${importResult.succeeded} chunks`);
-```
-
-### Data Integrity
-
-```typescript
-// Verify the integrity of a chunk
-const verificationResult = await context.verifyChunkIntegrity(chunk, storedHash);
-
-if (verificationResult.isValid) {
-  console.log('Chunk is valid');
-} else {
-  console.log(`Chunk integrity issues: ${verificationResult.errors.length}`);
-  
-  // Try to repair the chunk
-  const repairedChunk = await context.repairChunk(chunk, verificationResult);
-  
-  if (repairedChunk) {
-    console.log('Chunk repaired successfully');
-  } else {
-    console.log('Chunk could not be repaired');
-  }
-}
-```
-
-### Automatic Categorization
-
-```typescript
-// Initialize with categorizer enabled
-const context = new InfiniteContext({
-  openai,
-  categorizerOptions: {
-    cacheSize: 1000,
-    enableLearning: true
-  }
-});
-
-await context.initialize({
-  initializeCategorizer: true
-});
-
-// Store a prompt and output with automatic categorization
-const prompt = 'Explain how JavaScript promises work.';
-const output = 'JavaScript promises are objects that represent...';
-
-const chunkId = await context.storePromptAndOutput(prompt, output, {
-  metadata: {
-    source: 'user-question',
-    tags: ['javascript', 'async']
-  }
-});
-
-// Override automatic categorization with manual bucket assignment
-const overrideId = await context.storePromptAndOutput(
-  'What are the best practices for data visualization?',
-  'When creating data visualizations, follow these best practices...',
-  {
-    // Manual override provides feedback to improve future categorizations
-    overrideBucket: {
-      name: 'visualization',
-      domain: 'data'
-    }
-  }
-);
-
-// Update the categorizer when adding new buckets
-await context.updateCategorizer();
-```
-
-For more details, see the [Categorization documentation](docs/CATEGORIZATION.md).
-
-### Flat Vector Index Artifacts
-
-```typescript
-// The first functional release always recommends the supported exact flat index.
-const params = await context.getOptimalIndexParams(
-  chunks.length,
-  chunks[0].embedding.length
-);
-
-console.log(`Supported index type: ${params.type}`); // "flat"
-
-// Estimate memory usage for the flat index.
-const memoryUsage = await context.estimateIndexMemoryUsage(params, chunks.length);
-console.log(`Estimated memory usage: ${memoryUsage / (1024 * 1024)} MB`);
-
-// Rebuild writes an actual JSON artifact. HNSW/IVF requests are rejected until
-// approximate backends are implemented end-to-end.
-const rebuilt = await context.rebuildIndex(chunks, params, './vector-indices/chunks.flat-index.json');
-if (!rebuilt) {
-  throw new Error('Index rebuild failed');
-}
-```
-
-## Setup Guide for macOS
-
-This comprehensive guide will walk you through setting up InfiniteContext on macOS. For more detailed instructions, see the [macOS Setup Guide](docs/SETUP_MACOS.md).
-
-### Prerequisites
-
-1. **macOS Requirements**
-   - macOS 10.15 (Catalina) or newer
-   - At least 4GB of RAM (8GB+ recommended)
-   - 1GB of free disk space
-
-2. **Required Software**
-   - Node.js (v16.x or newer)
-   - npm (v7.x or newer)
-   - Git
-
-3. **API Keys**
-   - OpenAI API key (for embeddings and summarization)
-   - Google API credentials (optional, for Google Drive integration)
-
-### Installation Steps
-
-#### Step 1: Install Node.js and npm
-
-If you don't have Node.js installed:
+## Command line
 
 ```bash
-# Using Homebrew (recommended)
-brew install node
-
-# Verify installation
-node --version  # Should be v16.x or newer
-npm --version   # Should be v7.x or newer
+npm start -- --help
 ```
 
-If you prefer to manage multiple Node.js versions:
+It stores, searches, lists, redacts, deletes, exports, imports, backs up and verifies receipts. See [Command line](docs/LLAMAFILE.md#command-line).
+
+## Documentation
+
+- [API reference](docs/API.md)
+- [Architecture](docs/ARCHITECTURE.md), including the on-disk layout and guarantees
+- [Extending](docs/EXTENDING.md): storage providers, embeddings, LLMs, extractors
+- [Categorization](docs/CATEGORIZATION.md) and [memory monitoring](docs/MEMORY_MONITORING.md)
+- [Setup on macOS](docs/SETUP_MACOS.md) and [single-file executable](docs/LLAMAFILE.md)
+- [Retrieval benchmark](docs/retrieval-benchmark.md)
+- Decisions: [profile governance](docs/adr/0001-profile-memory-governance.md), [receipts](docs/adr/0002-governance-receipts.md)
+- [Audit of June 2026](docs/AUDIT.md) with the state of each finding
+
+Runnable programs are in [`examples/`](examples): `npm run example:basic`.
+
+## Development
 
 ```bash
-# Install nvm (Node Version Manager)
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.3/install.sh | bash
-
-# Install and use Node.js v18
-nvm install 18
-nvm use 18
-```
-
-#### Step 2: Clone the Repository
-
-```bash
-# Clone the repository
-git clone https://github.com/OtotaO/InfiniteContext.git
-cd InfiniteContext
-
-# Install dependencies
-npm install
-```
-
-#### Step 3: Configure Environment Variables
-
-Create a `.env` file in the project root:
-
-```bash
-touch .env
-```
-
-Add your API keys and configuration:
-
-```
-# OpenAI API Key (required for embeddings and summarization)
-OPENAI_API_KEY=your_openai_api_key_here
-
-# Google Drive Integration (optional)
-GOOGLE_CLIENT_ID=your_google_client_id
-GOOGLE_CLIENT_SECRET=your_google_client_secret
-GOOGLE_REDIRECT_URI=http://localhost:3000/oauth2callback
-GOOGLE_REFRESH_TOKEN=your_google_refresh_token
-
-# Storage Configuration (optional)
-STORAGE_BASE_PATH=~/infinite-context-data
-```
-
-#### Step 4: Build the Project
-
-```bash
-# Build the TypeScript code
-npm run build
-```
-
-#### Step 5: Run Basic Tests
-
-```bash
-# Run tests to ensure everything is working
 npm test
-```
-
-### Advanced Configuration
-
-#### Google Drive Integration
-
-To set up Google Drive integration:
-
-1. Create a Google Cloud project at https://console.cloud.google.com/
-2. Enable the Google Drive API
-3. Create OAuth 2.0 credentials
-4. Run the authorization flow to get a refresh token:
-
-```bash
-# Create a script to get the refresh token
-cat > get-google-token.js << 'EOF'
-import { OAuth2Client } from 'google-auth-library';
-import http from 'http';
-import url from 'url';
-import open from 'open';
-import dotenv from 'dotenv';
-
-dotenv.config();
-
-const CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
-const CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
-const REDIRECT_URI = 'http://localhost:3000/oauth2callback';
-const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
-
-const oauth2Client = new OAuth2Client(CLIENT_ID, CLIENT_SECRET, REDIRECT_URI);
-
-async function getRefreshToken() {
-  const authUrl = oauth2Client.generateAuthUrl({
-    access_type: 'offline',
-    scope: SCOPES,
-    prompt: 'consent'
-  });
-
-  console.log('Authorize this app by visiting this URL:', authUrl);
-  await open(authUrl);
-
-  return new Promise((resolve, reject) => {
-    const server = http.createServer(async (req, res) => {
-      try {
-        const queryParams = url.parse(req.url, true).query;
-        const code = queryParams.code;
-        
-        if (code) {
-          res.writeHead(200, {'Content-Type': 'text/html'});
-          res.end('Authentication successful! You can close this window.');
-          
-          const {tokens} = await oauth2Client.getToken(code);
-          console.log('Refresh token:', tokens.refresh_token);
-          
-          server.close();
-          resolve(tokens.refresh_token);
-        }
-      } catch (e) {
-        reject(e);
-      }
-    }).listen(3000);
-  });
-}
-
-getRefreshToken().catch(console.error);
-EOF
-
-# Install required packages
-npm install google-auth-library open
-
-# Run the script
-node get-google-token.js
-```
-
-5. Add the refresh token to your `.env` file
-
-#### Memory Monitoring
-
-Enable memory monitoring to get alerts when storage thresholds are reached:
-
-```javascript
-await context.initialize({
-  enableMemoryMonitoring: true,
-  memoryMonitoringConfig: {
-    bucketSizeThresholdMB: 100,
-    providerCapacityThresholdPercent: 80,
-    monitoringIntervalMs: 60000 // Check every minute
-  }
-});
-
-// Add a custom alert handler
-context.addMemoryAlertHandler((alert) => {
-  console.log(`ALERT: ${alert.message}`);
-  // Send notification, email, etc.
-});
-```
-
-### Troubleshooting
-
-#### Common Issues
-
-1. **"Error: No embedding function available"**
-   - Make sure you've provided a valid OpenAI API key
-   - Check that the embedding model is available in your OpenAI account
-
-2. **"Error: EACCES: permission denied"**
-   - Check file permissions in your storage directory
-   - Run with sudo (not recommended) or adjust permissions
-
-3. **"Error: Cannot find module"**
-   - Ensure you've run `npm install` and `npm run build`
-   - Check import paths in your code
-
-#### Debugging
-
-Enable debug logging by setting the DEBUG environment variable:
-
-```bash
-DEBUG=infinite-context:* node your-script.js
-```
-
-### Maintenance
-
-#### Backups
-
-Create regular backups of your data:
-
-```javascript
-// Create a backup
-const backup = await context.createBackup({
-  backupPath: '/Users/yourusername/backups',
-  includeVectorStores: true
-});
-
-console.log(`Backup created: ${backup.id}`);
-```
-
-#### Updates
-
-Keep the library updated:
-
-```bash
-# Pull latest changes
-git pull
-
-# Update dependencies
-npm update
-
-# Rebuild
-npm run build
+npm run typecheck
+npm run lint
 ```
 
 ## License

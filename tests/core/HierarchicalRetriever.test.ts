@@ -1,4 +1,4 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { HierarchicalRetriever } from '../../src/core/HierarchicalRetriever.js';
 import { Chunk, HierarchyLevel } from '../../src/core/types.js';
 
@@ -92,5 +92,37 @@ describe('HierarchicalRetriever', () => {
       [HierarchyLevel.MEMORY_TRACE]: 3,
       [HierarchyLevel.EPISODE]: 3
     });
+  });
+
+  it('accepts labels with half an emoji', () => {
+    const half = 'party \u{1F389}'.slice(0, -1);
+    const chunks = [chunk('cut', [1, 0], half, half, half), chunk('whole', [0, 1], 'party \u{1F389}', 'api', 'trace')];
+    const retriever = new HierarchicalRetriever(chunks);
+    expect(retriever.addChunk(chunk('later', [1, 1], half, half, half))).toBe(true);
+
+    const [found] = retriever.search([1, 0], { finalK: 1 }).results;
+    expect(found.chunk.id).toBe('cut');
+    expect(found.chunk.metadata.domain).toBe(half);
+    expect(retriever.search([0, 1], { finalK: 1 }).results[0].path[0].id).toBe('domain:party%20%F0%9F%8E%89');
+  });
+
+  it('does not route to memories that have expired', () => {
+    const inFuture = new Date(Date.now() + 60_000).toISOString();
+    const expiring = ['a', 'b', 'c'].map(id => {
+      const result = chunk(id, [1, 0], id, 'cat', 'trace');
+      result.metadata.expiresAt = inFuture;
+      return result;
+    });
+    const retriever = new HierarchicalRetriever([...expiring, chunk('live', [1, 0.5], 'd', 'cat', 'trace')]);
+    const found = () => retriever.search([1, 0]).results.map(result => result.chunk.id).sort();
+    expect(found()).toEqual(['a', 'b', 'c']);
+
+    jest.useFakeTimers({ now: Date.now() + 120_000 });
+    try {
+      expect(found()).toEqual(['live']);
+      expect(retriever.flatSearch([1, 0]).stats.flatCandidateCount).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

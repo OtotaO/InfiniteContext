@@ -7,10 +7,14 @@
 # commit/push time, consuming ZERO CI minutes, so the gate keeps working even
 # when Actions is dead.
 #
-# The full gate is the EXACT mirror of .github/workflows/ci.yml:
-#     npm run build   (== tsc; this is the type-check + emit)
-#     npm test        (== jest)
-# CI and the hook call the same npm scripts, so they cannot drift.
+# The pre-push gate runs the same npm scripts, in the same order, as
+# .github/workflows/ci.yml:
+#     npm run lint        (eslint: src, tests, scripts, examples)
+#     npm run typecheck   (tsc: src, tests, examples)
+#     npm run build       (tsc: emits dist)
+#     npm test            (jest)
+# Change both files together. CI alone also runs the matrix of Node.js versions
+# and `npm run smoke:package`, which needs the network.
 #
 # Bypass (use sparingly, e.g. WIP/docs-only commits):
 #     git commit --no-verify
@@ -18,21 +22,18 @@
 # ---------------------------------------------------------------------------
 
 pre-commit:
-  parallel: false
+  parallel: true
   commands:
-    # Fast subset: type-check only (no emit), target < 10s.
-    # NOTE: `npm run lint` is intentionally NOT used here — the repo declares an
-    # eslint script but ships NO eslint config, so it would error. Add an
-    # .eslintrc + uncomment below once lint is configured.
+    # Fast subset: the staged files, and the types of the library.
+    lint:
+      glob: "*.{ts,js,mjs}"
+      run: npx eslint --no-warn-ignored {staged_files}
     typecheck:
+      glob: "*.{ts,json}"
       run: npx tsc --noEmit
-    # lint:
-    #   glob: "src/**/*.{js,ts}"
-    #   run: npm run lint
 
 pre-push:
   parallel: false
   commands:
-    # FULL gate = exact mirror of CI. Target < 2 min.
     gate:
-      run: npm run build && npm test
+      run: npm run lint && npm run typecheck && npm run build && npm test

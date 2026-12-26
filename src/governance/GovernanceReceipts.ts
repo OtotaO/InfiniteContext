@@ -19,6 +19,7 @@ import {
   sign as edSign,
   verify as edVerify,
   createHash,
+  createHmac,
   createPublicKey,
   createPrivateKey,
   KeyObject,
@@ -30,7 +31,17 @@ export type GovernanceOperation = 'redact' | 'delete' | 'export';
 export interface ReceiptAffectedRecord {
   id: string;
   type: 'chunk' | 'profile-memory' | 'user-profile';
-  /** Hash of the record's content before the operation. */
+  /**
+   * Digest of the record's content before the operation.
+   *
+   * Exports carry a plain SHA-256, so a recipient can check what was disclosed.
+   * Erasures carry a keyed `hmac:` fingerprint instead: a plain hash of a short
+   * value (a phone number, a name) could be reversed by guessing, which would
+   * undo the erasure. Only the holder of the signing key can match one, see
+   * {@link ReceiptSigner.fingerprint}. Receipts from older versions carry a
+   * plain hash for erasures too. `unavailable` means the content could not be
+   * read when it was erased, e.g. because its provider was offline.
+   */
   beforeHash: string;
   /** Hash of the record's content after the operation (omitted for export). */
   afterHash?: string;
@@ -43,6 +54,10 @@ export interface ReceiptPayload {
   reason?: string;
   matched: number;
   changed: number;
+  /** Matched records spared because of a legal hold (omitted when none). */
+  held?: number;
+  /** Set when the operation was explicitly allowed to erase records on legal hold. */
+  legalHoldOverridden?: true;
   affected: ReceiptAffectedRecord[];
   /** Hash of the previous receipt, forming an append-only chain (null for the first). */
   prev: string | null;
@@ -124,6 +139,13 @@ export class ReceiptSigner {
   /** Public material for offline verification (JWK + key id). */
   publicJwk(): JsonWebKey & { kid: string } {
     return { ...(this.publicKey.export({ format: 'jwk' }) as JsonWebKey), kid: this.kid };
+  }
+
+  /** Keyed digest of erased content, recomputable only with this private key. */
+  fingerprint(content: string): string {
+    const secret = this.privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+    const key = createHmac('sha256', secret).update('infinitecontext.erasure_fingerprint.v1').digest();
+    return `hmac:${createHmac('sha256', key).update(content, 'utf8').digest('hex')}`;
   }
 
   /** Sign a payload, producing a detached-signature receipt. */

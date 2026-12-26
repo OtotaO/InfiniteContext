@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { MemoryManager } from '../../src/core/MemoryManager.js';
 import { DeletionStatus, UserProfileMemory } from '../../src/core/types.js';
+import { filesContaining, withTempDir } from './helpers.js';
 
 const embeddingFunction = async (text: string) => [text.length || 1, 1, 0];
 
@@ -103,4 +104,21 @@ describe('profile memory persistence', () => {
       await fs.rm(basePath, { recursive: true, force: true });
     }
   });
+
+  it('does not bring an erased profile back from an older copy, also one added before opening', () => withTempDir(async basePath => {
+    const first = new MemoryManager({ basePath, embeddingFunction });
+    await first.initialize();
+    await first.storeUserProfileMemory(buildProfile('u1'));
+    const [copy] = first.getUserProfileMemories('u1');
+    first.deleteMemories({ userId: 'u1' });
+    await expect(first.storeUserProfileMemory(copy)).rejects.toThrow(/has been erased/);
+    await first.shutdown();
+
+    const second = new MemoryManager({ basePath, embeddingFunction });
+    await second.storeUserProfileMemory(copy);
+    await second.initialize();
+    expect(second.getUserProfileMemories('u1')).toEqual([]);
+    await second.shutdown();
+    expect(await filesContaining(basePath, 'espresso')).toEqual([]);
+  }));
 });

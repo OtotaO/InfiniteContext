@@ -1,201 +1,68 @@
-# Prompt Categorization System
+# Prompt categorization
 
-The InfiniteContext library includes a powerful categorization system that automatically organizes prompts and their outputs into appropriate buckets. This document explains how the categorization system works and how to use it in your applications.
-
-## Overview
-
-The categorization system uses a combination of strategies to determine the most appropriate bucket for a given prompt and its output:
-
-1. **Keyword Matching**: Fast categorization based on keywords and regex patterns
-2. **Vector Similarity**: Semantic categorization using embeddings
-3. **Adaptive Learning**: Learns from past categorizations and user feedback
-
-The system is designed to be:
-- **Fast**: Prioritizes speed for real-time applications
-- **Accurate**: Uses multiple strategies to improve categorization accuracy
-- **Adaptive**: Learns from user feedback to improve over time
-- **Extensible**: Can be customized with additional strategies
-
-## Getting Started
-
-### Initialization
-
-To use the categorization system, you need to initialize it when creating your InfiniteContext instance:
+`storePromptAndOutput` files a prompt and its output in the bucket they fit best.
 
 ```typescript
 import { InfiniteContext } from '@ototao/infinite-context';
-import { OpenAI } from 'openai';
 
-// Create an OpenAI client (required for embeddings)
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const context = new InfiniteContext({ embeddingFunction });
+await context.initialize();
 
-// Create InfiniteContext with categorizer options
-const context = new InfiniteContext({
-  openai,
-  categorizerOptions: {
-    cacheSize: 1000,           // Number of categorizations to cache
-    cacheExpiration: 86400000, // Cache expiration in ms (24 hours)
-    enableLearning: true       // Enable adaptive learning
-  }
-});
-
-// Initialize with categorizer enabled
-await context.initialize({
-  initializeCategorizer: true
-});
+await context.storePromptAndOutput('How do JavaScript promises work?', 'A promise represents …');
 ```
 
-### Storing Prompts with Automatic Categorization
+The categorizer is on whenever an embedding function is available. Turn it off with `initialize({ initializeCategorizer: false })`.
 
-Use the `storePromptAndOutput` method to store a prompt and its output with automatic categorization:
+## How a bucket is chosen
+
+1. If `overrideBucket` is given, that bucket.
+2. Otherwise `metadata.domain` and `metadata.category`, if both are given.
+3. Otherwise the best matching existing category, if one scores above its threshold. If only `metadata.domain` or only `metadata.category` is given, a match is used only when it agrees with that half.
+4. If only a category is given and a caller already named a bucket so, that bucket. Whatever is still missing then, the domain or the category, comes from the [memory extractor](EXTENDING.md#memory-extractors), and buckets are created as needed.
+
+A custom memory extractor receives the outcome of steps 2 and 3 as hints and decides itself.
+
+Within the bucket, episodes are grouped by trace: `traceId` if given, else a label derived from the prompt.
+
+A bucket directly below a root is a category, together with its traces. So is a root bucket that holds content itself or in traces directly below it. A root that only groups other categories is not one.
+
+A category that no caller named is named after words of its first prompt. When a later prompt matches it, the episode goes into that bucket, but the episode is not labelled with the name: that name belongs to another memory, and is dropped once that memory is erased.
+
+A category's keywords, example prompts and mean embedding come from its content. Three strategies score it, each from 0 to 1:
+
+- **Keywords** in the prompt and output. Several distinctive hits are needed to decide without the next step.
+- **Embeddings**: similarity to the category's mean embedding.
+- **Feedback**: corrections of similar prompts raise or lower a score by at most 0.6.
+
+Results are cached by prompt and output. Erasing memories, storing with `overrideBucket` and recovering a backup refresh the categories. A new bucket created by storing is known when the next prompt is categorized. Storing more in a known bucket does not refresh its category. Call `updateCategorizer()` to do so, and after changing buckets directly through the manager.
+
+## Correcting it
 
 ```typescript
-const prompt = 'Explain how JavaScript promises work.';
-const output = 'JavaScript promises are objects that represent...';
-
-// Store with automatic categorization
-const chunkId = await context.storePromptAndOutput(prompt, output);
+await context.storePromptAndOutput(prompt, output, {
+  overrideBucket: { name: 'visualization', domain: 'data' },
+});
 ```
 
-### Manual Override with Feedback
+This stores the memory there, and teaches the categorizer that similarly worded prompts belong there. What it learns is kept in memory only, as salted word hashes, and is gone after a restart. The memories themselves still count towards their category.
 
-You can override the automatic categorization and provide feedback to improve future categorizations:
-
-```typescript
-const prompt = 'What are the best practices for data visualization?';
-const output = 'When creating data visualizations, follow these best practices...';
-
-// Override with a specific bucket
-const chunkId = await context.storePromptAndOutput(
-  prompt,
-  output,
-  {
-    overrideBucket: {
-      name: 'visualization',
-      domain: 'data'
-    }
-  }
-);
-```
-
-### Updating the Categorizer
-
-If you add new buckets or make significant changes to your content, you should update the categorizer:
-
-```typescript
-await context.updateCategorizer();
-```
-
-## How It Works
-
-### Categorization Process
-
-1. **Cache Check**: First, the system checks if the prompt has been categorized before
-2. **Strategy Application**: If not in cache, it applies each strategy in sequence:
-   - Keyword matching (fastest)
-   - Vector similarity (more accurate but slower)
-   - Adaptive learning (if enabled)
-3. **Result Selection**: The best match is selected based on confidence scores
-4. **Caching**: The result is cached for future use
-
-### Bucket Initialization
-
-The categorizer automatically initializes categories from existing buckets:
-
-1. **Keyword Extraction**: Extracts keywords from bucket content
-2. **Pattern Generation**: Generates regex patterns from keywords
-3. **Embedding Generation**: Creates representative embeddings for vector similarity
-
-## Advanced Configuration
-
-### Custom Thresholds
-
-You can configure the confidence thresholds for each strategy:
+## Options
 
 ```typescript
 const context = new InfiniteContext({
-  openai,
+  embeddingFunction,
   categorizerOptions: {
+    cacheSize: 1000,           // 0 turns the cache off
+    cacheExpiration: 86400000, // milliseconds; 0 means never
+    enableLearning: true,
     defaultThresholds: {
-      keywordMatchThreshold: 0.3,     // Minimum keyword match score (0-1)
-      vectorSimilarityThreshold: 0.7  // Minimum similarity score (0-1)
-    }
-  }
+      keywordMatchThreshold: 0.3,
+      vectorSimilarityThreshold: 0.7, // depends on the embedding model
+    },
+  },
 });
 ```
 
-### Metadata and Tags
+Categorizing without a confident keyword match costs two embedding requests, one for the prompt and one for the output, and none while no category has content. Storing the memory makes a further one. If categorizing fails, storing fails: guessing would put the memory in the wrong place.
 
-You can include additional metadata and tags when storing prompts:
-
-```typescript
-const chunkId = await context.storePromptAndOutput(
-  prompt,
-  output,
-  {
-    metadata: {
-      source: 'user-question',
-      tags: ['javascript', 'async', 'programming']
-    }
-  }
-);
-```
-
-## Performance Considerations
-
-- **Cache Size**: Adjust the cache size based on your application's memory constraints and categorization frequency
-- **Learning**: Adaptive learning improves accuracy but requires more memory
-- **Embeddings**: Vector similarity requires embedding generation, which can be computationally expensive
-
-## Example
-
-See the complete example in `examples/categorization-example.ts` for a demonstration of how to use the categorization system.
-
-## API Reference
-
-### InfiniteContext Constructor Options
-
-```typescript
-interface CategorizerOptions {
-  cacheSize?: number;         // Maximum number of entries in the cache
-  cacheExpiration?: number;   // Time in milliseconds before cache entries expire
-  enableLearning?: boolean;   // Whether to enable adaptive learning
-  defaultThresholds?: {
-    keywordMatchThreshold: number;    // Minimum keyword match score (0-1)
-    vectorSimilarityThreshold: number; // Minimum similarity score (0-1)
-  };
-}
-
-// Used in InfiniteContext constructor
-interface InfiniteContextOptions {
-  // ... other options
-  categorizerOptions?: CategorizerOptions;
-}
-```
-
-### storePromptAndOutput Method
-
-```typescript
-interface StorePromptAndOutputOptions {
-  metadata?: Partial<Omit<Metadata, 'id' | 'timestamp'>>;
-  summarize?: boolean;
-  preferredTier?: StorageTier;
-  overrideBucket?: { name: string, domain: string };
-}
-
-// Method signature
-storePromptAndOutput(
-  prompt: string,
-  output: string,
-  options?: StorePromptAndOutputOptions
-): Promise<string>;
-```
-
-### updateCategorizer Method
-
-```typescript
-// Method signature
-updateCategorizer(): Promise<void>;
-```
+Keywords and stop words are English. Other languages rely on embeddings.

@@ -1,25 +1,19 @@
-/**
- * Keyword-based categorization strategy
- * 
- * This strategy uses keywords and regex patterns to quickly categorize
- * prompts and outputs without requiring embeddings.
- */
-
 import { CategorizationStrategy } from './StrategyInterface.js';
 import { CategoryMatch, CategoryMetadata } from '../models/CategoryModel.js';
+import { keywordPattern, normalizeApostrophes } from '../utils/TextAnalyzer.js';
+
+/** Weight of a word found only in the output, relative to one in the prompt. */
+const OUTPUT_WEIGHT = 0.5;
+/**
+ * How fast evidence saturates: one distinctive word scores 0.33 and five score
+ * 0.86, so only a broad overlap can skip the semantic strategy.
+ */
+const SATURATION = 0.4;
 
 /**
- * Strategy that uses keywords and patterns for fast categorization
+ * Fast, embedding-free categorization by whole-word keyword overlap.
  */
 export class KeywordStrategy implements CategorizationStrategy {
-  /**
-   * Categorize a prompt and its output using keywords and patterns
-   * 
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @param categories - Available categories to choose from
-   * @returns Array of category matches, sorted by score (descending)
-   */
   async categorize(
     prompt: string,
     output: string,
@@ -27,54 +21,66 @@ export class KeywordStrategy implements CategorizationStrategy {
   ): Promise<CategoryMatch[]> {
     const normalizedPrompt = this.normalizeText(prompt);
     const normalizedOutput = this.normalizeText(output);
-    const combinedText = `${normalizedPrompt} ${normalizedOutput}`;
-    
-    const matches: CategoryMatch[] = [];
-    
-    // Check each category's patterns and keywords
-    for (const category of categories) {
-      let score = 0;
-      
-      // Pattern matching (regex)
-      for (const pattern of category.patterns) {
-        if (pattern.test(combinedText)) {
-          score += 0.5;  // Strong indicator
-        }
+    const weightOf = this.keywordWeights(categories);
+
+    // Categories share keywords, so test each pattern once.
+    const hits = new Map<string, number>();
+    const hit = (pattern: RegExp): number => {
+      const id = `${pattern.flags}/${pattern.source}`;
+      let strength = hits.get(id);
+      if (strength === undefined) {
+        strength = this.matches(pattern, normalizedPrompt) ? 1
+          : this.matches(pattern, normalizedOutput) ? OUTPUT_WEIGHT : 0;
+        hits.set(id, strength);
       }
-      
-      // Keyword matching
-      const keywordMatches = category.keywords.filter(keyword => 
-        combinedText.includes(keyword)
-      );
-      
-      // Calculate keyword match score (0-0.5)
-      const keywordScore = category.keywords.length > 0
-        ? (keywordMatches.length / category.keywords.length) * 0.5
-        : 0;
-      
-      score += keywordScore;
-      
-      // Only include categories that meet the threshold
-      if (score >= category.confidence.keywordMatchThreshold) {
-        matches.push({
-          categoryId: category.id,
-          score,
-          strategy: 'keyword'
-        });
+      return strength;
+    };
+
+    const matches: CategoryMatch[] = [];
+    for (const category of categories) {
+      let evidence = 0;
+      const generated = new Set<string>();
+      for (const keyword of new Set(category.keywords)) {
+        const pattern = keywordPattern(keyword);
+        generated.add(pattern.source);
+        evidence += hit(pattern) * weightOf(keyword);
+      }
+      // Patterns that merely restate a keyword must not count it twice.
+      for (const pattern of category.patterns) {
+        if (!generated.has(pattern.source)) evidence += hit(pattern);
+      }
+
+      const score = 1 - Math.exp(-SATURATION * evidence);
+      if (score > 0 && score >= category.confidence.keywordMatchThreshold) {
+        matches.push({ categoryId: category.id, score, strategy: 'keyword' });
       }
     }
-    
-    // Sort by score (descending)
     return matches.sort((a, b) => b.score - a.score);
   }
-  
-  /**
-   * Normalize text for consistent matching
-   * 
-   * @param text - The text to normalize
-   * @returns Normalized text
-   */
+
+  /** Inverse document frequency scaled to 0-1: a word every category has says nothing. */
+  private keywordWeights(categories: CategoryMetadata[]): (keyword: string) => number {
+    // A domain can hold two buckets of one name; they are one category to the caller.
+    const keysByKeyword = new Map<string, Set<string>>();
+    const keys = new Set<string>();
+    for (const category of categories) {
+      if (category.keywords.length > 0) keys.add(category.key);
+      for (const keyword of category.keywords) {
+        const holders = keysByKeyword.get(keyword) ?? new Set<string>();
+        holders.add(category.key);
+        keysByKeyword.set(keyword, holders);
+      }
+    }
+    if (keys.size < 2) return () => 1;
+    return keyword => Math.log(keys.size / (keysByKeyword.get(keyword)?.size ?? 1)) / Math.log(keys.size);
+  }
+
+  private matches(pattern: RegExp, text: string): boolean {
+    pattern.lastIndex = 0;
+    return pattern.test(text);
+  }
+
   private normalizeText(text: string): string {
-    return text.toLowerCase().trim();
+    return normalizeApostrophes(text.normalize('NFC')).toLowerCase();
   }
 }

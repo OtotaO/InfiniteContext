@@ -1,116 +1,50 @@
-/**
- * Vector similarity-based categorization strategy
- * 
- * This strategy uses embeddings to find semantically similar categories
- * based on cosine similarity between the prompt/output and category
- * representative embeddings.
- */
-
 import { CategorizationStrategy } from './StrategyInterface.js';
 import { CategoryMatch, CategoryMetadata } from '../models/CategoryModel.js';
 import { Vector } from '../../core/types.js';
+import { cosineSimilarity, toUnitVector } from '../utils/VectorMath.js';
+
+/** Weight of the prompt against the output in the query vector. */
+const PROMPT_WEIGHT = 0.7;
 
 /**
- * Strategy that uses vector embeddings for semantic categorization
+ * Semantic categorization: cosine similarity between the prompt/output and each
+ * category's representative embeddings.
  */
 export class VectorSimilarityStrategy implements CategorizationStrategy {
-  /**
-   * Create a new VectorSimilarityStrategy
-   * 
-   * @param embeddingFunction - Function to generate embeddings from text
-   */
-  constructor(
-    private embeddingFunction: (text: string) => Promise<Vector>
-  ) {}
-  
-  /**
-   * Categorize a prompt and its output using vector similarity
-   * 
-   * @param prompt - The prompt text
-   * @param output - The output text
-   * @param categories - Available categories to choose from
-   * @returns Array of category matches, sorted by score (descending)
-   */
+  constructor(private readonly embeddingFunction: (text: string) => Promise<Vector>) {}
+
   async categorize(
     prompt: string,
     output: string,
     categories: CategoryMetadata[]
   ): Promise<CategoryMatch[]> {
-    // Generate embeddings for the prompt and output
-    const promptEmbedding = await this.embeddingFunction(prompt);
-    const outputEmbedding = await this.embeddingFunction(output);
-    
-    // Combine embeddings (weighted average)
-    const combinedEmbedding = this.combineEmbeddings(
-      promptEmbedding, 
-      outputEmbedding,
-      0.7  // Weight prompt higher than output
-    );
-    
+    // Embedding calls cost time and money: skip them when nothing can match.
+    if (!categories.some(category => category.representativeEmbeddings.length > 0)) return [];
+
+    const [promptVector, outputVector] = await Promise.all([this.embed(prompt), this.embed(output)]);
+    const query = this.combine(promptVector, outputVector);
+    if (!query) return [];
+
     const matches: CategoryMatch[] = [];
-    
-    // Compare with each category's representative embeddings
     for (const category of categories) {
-      // Skip categories with no representative embeddings
-      if (!category.representativeEmbeddings || category.representativeEmbeddings.length === 0) {
-        continue;
+      let score = 0;
+      for (const embedding of category.representativeEmbeddings) {
+        score = Math.max(score, cosineSimilarity(query, embedding));
       }
-      
-      const similarities = category.representativeEmbeddings.map(embedding => 
-        this.cosineSimilarity(combinedEmbedding, embedding)
-      );
-      
-      // Use the highest similarity score
-      const score = Math.max(...similarities);
-      
-      if (score >= category.confidence.vectorSimilarityThreshold) {
-        matches.push({
-          categoryId: category.id,
-          score,
-          strategy: 'vector'
-        });
+      if (score > 0 && score >= category.confidence.vectorSimilarityThreshold) {
+        matches.push({ categoryId: category.id, score: Math.min(1, score), strategy: 'vector' });
       }
     }
-    
-    // Sort by score (descending)
     return matches.sort((a, b) => b.score - a.score);
   }
-  
-  /**
-   * Combine prompt and output embeddings with weighting
-   * 
-   * @param promptEmbedding - The prompt embedding
-   * @param outputEmbedding - The output embedding
-   * @param promptWeight - Weight to give the prompt (0-1)
-   * @returns Combined embedding
-   */
-  private combineEmbeddings(
-    promptEmbedding: Vector, 
-    outputEmbedding: Vector, 
-    promptWeight: number
-  ): Vector {
-    const outputWeight = 1 - promptWeight;
-    return promptEmbedding.map((value, i) => 
-      value * promptWeight + outputEmbedding[i] * outputWeight
-    );
+
+  /** Embedding APIs reject blank input, so blank text has no vector. */
+  private async embed(text: string): Promise<Vector | undefined> {
+    return text.trim() ? toUnitVector(await this.embeddingFunction(text)) : undefined;
   }
-  
-  /**
-   * Calculate cosine similarity between two vectors
-   * 
-   * @param a - First vector
-   * @param b - Second vector
-   * @returns Similarity score (0-1)
-   */
-  private cosineSimilarity(a: Vector, b: Vector): number {
-    const dotProduct = a.reduce((sum, val, i) => sum + val * b[i], 0);
-    const magnitudeA = Math.sqrt(a.reduce((sum, val) => sum + val * val, 0));
-    const magnitudeB = Math.sqrt(b.reduce((sum, val) => sum + val * val, 0));
-    
-    if (magnitudeA === 0 || magnitudeB === 0) {
-      return 0;
-    }
-    
-    return dotProduct / (magnitudeA * magnitudeB);
+
+  private combine(prompt: Vector | undefined, output: Vector | undefined): Vector | undefined {
+    if (!prompt || !output || prompt.length !== output.length) return prompt ?? output;
+    return prompt.map((value, i) => value * PROMPT_WEIGHT + output[i] * (1 - PROMPT_WEIGHT));
   }
 }

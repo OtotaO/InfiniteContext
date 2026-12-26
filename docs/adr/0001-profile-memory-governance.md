@@ -10,15 +10,13 @@ The codebase ended up with two independently-introduced "profile memory" types:
 - **`ProfileMemory`** (from the safety-controls work): a flat, manually-authored
   `{ userId, domain, key, value, tags, … }` fact that carries the full
   governance lifecycle (`retentionPolicy`, `expiresAt`, `sensitivity`,
-  `deletionStatus`, redaction/deletion tombstones). Stored in
-  `safetyProfileMemories`, set via `upsertProfileMemory()`.
+  `deletionStatus`, redaction/deletion tombstones). Set via `upsertProfileMemory()`.
 
 - **`UserProfileMemory`** (from the profile-extraction work): a structured
   aggregate of confidence-weighted `UserProfileMemoryField`s grouped into
   `preferences` / `interests` / `emotionalState` / `behavioralPatterns`, each
   field carrying provenance (`confidence`, `evidence`, `sourceEpisodeIds`,
-  `traceIds`, `lastObservedAt`). Auto-extracted from episodes, stored in
-  `profileMemories`, retrieved as snippets injected into search.
+  `traceIds`, `lastObservedAt`). Auto-extracted from episodes, retrieved as snippets injected into search.
 
 The near-identical names suggested redundancy, and there was pressure to "unify
 the two models" into one type.
@@ -74,6 +72,18 @@ Boundary / future work (intentionally out of scope here):
   `userProfileMatchesQuery`.
 - The `ProfileMemory` / `UserProfileMemory` names remain (renaming would break
   the public API). This ADR is the disambiguation of record.
+
+## Update, 2026-12
+
+- Both shapes now live in `ProfileStore` and are persisted in the manifest only.
+  Earlier versions wrote a second copy of each extracted profile to a storage
+  provider, which nothing read and erasure did not reach. Those copies are
+  removed when a store is opened.
+- `deleteUserProfileMemory` removes the profile without a tombstone and leaves a
+  receipt. It requires a `profileId` or `userId`.
+- `redactMemories` and `deleteMemories` skip records on legal hold unless
+  `overrideLegalHold` is set, and reject filters that are present but empty.
+- Privacy settings are persisted with the store.
 
 ## Alternatives considered
 

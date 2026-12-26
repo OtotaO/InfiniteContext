@@ -1,84 +1,74 @@
 /**
- * Error handling utilities for InfiniteContext
- * 
- * This module provides a comprehensive error handling system for InfiniteContext,
- * including custom error types, error logging, and recovery mechanisms.
+ * Error handling for InfiniteContext: typed errors, a process-wide handler
+ * that logs and notifies listeners, and a wrapper for async functions.
+ *
+ * Importing this module has no side effects. Errors are logged to stderr;
+ * nothing is written to disk until `errorHandler.configure({ logDirectory })`
+ * is called. Memories are private and must stay erasable, so log entries never
+ * contain call arguments, memory content or credentials.
  */
 
-import winston from 'winston';
-import path from 'path';
-import os from 'os';
 import fs from 'fs';
+import path from 'path';
+import { types } from 'util';
+import { definedProps } from '../core/ChunkUtils.js';
+import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from './FileUtils.js';
 
-// Define custom error types
+export interface InfiniteContextErrorOptions {
+  code: string;
+  details?: Record<string, unknown>;
+  recoverable?: boolean;
+  cause?: unknown;
+}
+
 export class InfiniteContextError extends Error {
   public code: string;
-  public details?: Record<string, any>;
+  public details?: Record<string, unknown>;
   public recoverable: boolean;
   public timestamp: string;
 
-  constructor(message: string, options: {
-    code: string;
-    details?: Record<string, any>;
-    recoverable?: boolean;
-    cause?: Error;
-  }) {
-    super(message);
+  constructor(message: string, options: InfiniteContextErrorOptions) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = this.constructor.name;
     this.code = options.code;
     this.details = options.details;
     this.recoverable = options.recoverable ?? false;
     this.timestamp = new Date().toISOString();
-    
-    // Set the cause if provided
-    if (options.cause) {
-      this.cause = options.cause;
-    }
-    
-    // Capture stack trace
-    Error.captureStackTrace(this, this.constructor);
   }
 }
 
-// Type for error options without code
-type ErrorOptionsWithoutCode = Omit<{
-  details?: Record<string, any>;
-  recoverable?: boolean;
-  cause?: Error;
-}, 'code'>;
+type OptionalCodeOptions = Partial<InfiniteContextErrorOptions>;
 
-// Specific error types
 export class StorageError extends InfiniteContextError {
-  constructor(message: string, options: ErrorOptionsWithoutCode & { code?: string }) {
+  constructor(message: string, options: OptionalCodeOptions = {}) {
     super(message, { ...options, code: options.code || 'STORAGE_ERROR' });
   }
 }
 
 export class VectorStoreError extends InfiniteContextError {
-  constructor(message: string, options: ErrorOptionsWithoutCode & { code?: string }) {
+  constructor(message: string, options: OptionalCodeOptions = {}) {
     super(message, { ...options, code: options.code || 'VECTOR_STORE_ERROR' });
   }
 }
 
 export class EmbeddingError extends InfiniteContextError {
-  constructor(message: string, options: ErrorOptionsWithoutCode & { code?: string }) {
+  constructor(message: string, options: OptionalCodeOptions = {}) {
     super(message, { ...options, code: options.code || 'EMBEDDING_ERROR' });
   }
 }
 
 export class SummarizationError extends InfiniteContextError {
-  constructor(message: string, options: ErrorOptionsWithoutCode & { code?: string }) {
+  constructor(message: string, options: OptionalCodeOptions = {}) {
     super(message, { ...options, code: options.code || 'SUMMARIZATION_ERROR' });
   }
 }
 
 export class ConfigurationError extends InfiniteContextError {
-  constructor(message: string, options: ErrorOptionsWithoutCode & { code?: string }) {
+  constructor(message: string, options: OptionalCodeOptions = {}) {
     super(message, { ...options, code: options.code || 'CONFIGURATION_ERROR' });
   }
 }
 
-// Error codes
 export const ErrorCodes = {
   // Storage errors
   STORAGE_PROVIDER_NOT_FOUND: 'STORAGE_PROVIDER_NOT_FOUND',
@@ -118,206 +108,310 @@ export const ErrorCodes = {
   PERMISSION_DENIED: 'PERMISSION_DENIED',
 };
 
-// Ensure log directory exists
-const logDir = path.join(os.homedir(), '.infinite-context', 'logs');
-try {
-  if (!fs.existsSync(path.dirname(logDir))) {
-    fs.mkdirSync(path.dirname(logDir), { recursive: true });
-  }
-  if (!fs.existsSync(logDir)) {
-    fs.mkdirSync(logDir, { recursive: true });
-  }
-} catch (error) {
-  console.error('Failed to create log directory:', error);
+/** Whether a value is an Error, including one created in another realm. */
+function isError(value: unknown): value is Error {
+  return value instanceof Error || types.isNativeError(value);
 }
 
-// Create a logger
-const logger = winston.createLogger({
-  level: 'info',
-  format: winston.format.combine(
-    winston.format.timestamp(),
-    winston.format.json()
-  ),
-  defaultMeta: { service: 'infinite-context' },
-  transports: [
-    new winston.transports.File({ 
-      filename: path.join(logDir, 'error.log'), 
-      level: 'error',
-      maxsize: 5242880, // 5MB
-      maxFiles: 5,
-    }),
-    new winston.transports.File({ 
-      filename: path.join(logDir, 'combined.log'),
-      maxsize: 5242880, // 5MB
-      maxFiles: 5,
-    }),
-  ],
-});
+const OMITTED = '[omitted]';
+const MAX_DEPTH = 6;
+const MAX_ENTRIES = 50;
+const MAX_STRING_LENGTH = 2_000;
+const MAX_STACK_LENGTH = 8_000;
+/** Longer all-number arrays are treated as embeddings. */
+const MAX_NUMBER_ARRAY = 16;
 
-// Add console transport in development
-if (process.env.NODE_ENV !== 'production') {
-  logger.add(new winston.transports.Console({
-    format: winston.format.combine(
-      winston.format.colorize(),
-      winston.format.simple()
-    ),
-  }));
+/** Keys that hold memory content, call arguments or raw requests (normalised). */
+const PRIVATE_KEYS = new Set([
+  'args', 'arguments', 'body', 'chunk', 'chunks', 'config', 'content', 'contents', 'data', 'embedding',
+  'embeddings', 'episodetext', 'evidence', 'extractedmemory', 'headers', 'input', 'memory', 'memories',
+  'messages', 'metadata', 'output', 'profile', 'prompt', 'query', 'queryvector', 'request', 'response',
+  'summaries', 'summary', 'text', 'userprofileattributes', 'value', 'vector',
+]);
+const SECRET_KEY = /password|passphrase|secret|token|apikey|authorization|credential|cookie|privatekey/;
+
+function truncate(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}... [truncated]` : text;
 }
 
-// Error handler class
-export class ErrorHandler {
-  private static instance: ErrorHandler;
-  private errorListeners: Array<(error: InfiniteContextError) => void> = [];
-  
-  private constructor() {
-    // Private constructor to enforce singleton pattern
+function isPrivateKey(key: string, value: unknown): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z]/g, '');
+  // A numeric "maxTokens" is a setting, not a secret.
+  return PRIVATE_KEYS.has(normalized) || (typeof value !== 'number' && SECRET_KEY.test(normalized));
+}
+
+/**
+ * Convert arbitrary error details into plain JSON-safe data: errors keep their
+ * message, code and cause, private keys and vectors are dropped, cycles and
+ * oversized values are cut.
+ */
+function sanitize(value: unknown, depth = 0, ancestors: readonly object[] = []): unknown {
+  switch (typeof value) {
+    case 'string':
+      return truncate(value, MAX_STRING_LENGTH);
+    case 'number':
+    case 'boolean':
+    case 'undefined':
+      return value;
+    case 'bigint':
+      return value.toString();
+    case 'function':
+    case 'symbol':
+      return `[${typeof value}]`;
   }
-  
-  public static getInstance(): ErrorHandler {
-    if (!ErrorHandler.instance) {
-      ErrorHandler.instance = new ErrorHandler();
+  if (value === null) return null;
+  const object = value as object;
+  if (ancestors.includes(object)) return '[circular]';
+  if (depth >= MAX_DEPTH) return '[nested]';
+  const nested = (entry: unknown) => sanitize(entry, depth + 1, [...ancestors, object]);
+
+  if (isError(object)) {
+    // Only known fields: HTTP client errors also carry requests with credentials.
+    const { name, message, stack, cause } = object;
+    const { code, details } = object as Partial<InfiniteContextError>;
+    return definedProps({
+      name,
+      message: truncate(String(message), MAX_STRING_LENGTH),
+      code: typeof code === 'string' || typeof code === 'number' ? code : undefined,
+      details: details === undefined ? undefined : nested(details),
+      cause: cause === undefined ? undefined : nested(cause),
+      stack: typeof stack === 'string' ? truncate(stack, MAX_STACK_LENGTH) : undefined,
+    });
+  }
+  if (object instanceof Date) return Number.isNaN(object.getTime()) ? 'Invalid Date' : object.toISOString();
+  if (ArrayBuffer.isView(object)) return `[${object.constructor.name} of ${object.byteLength} bytes]`;
+  if (object instanceof Map || object instanceof Set) return `[${object.constructor.name} of ${object.size} entries]`;
+  if (Array.isArray(object)) {
+    if (object.length > MAX_NUMBER_ARRAY && object.every(entry => typeof entry === 'number')) {
+      return `[${object.length} numbers]`;
     }
-    return ErrorHandler.instance;
+    const kept: unknown[] = object.slice(0, MAX_ENTRIES).map(nested);
+    return object.length > MAX_ENTRIES ? [...kept, `[${object.length - MAX_ENTRIES} more]`] : kept;
   }
-  
-  /**
-   * Handle an error
-   * 
-   * @param error - The error to handle
-   * @param context - Additional context for the error
-   * @returns True if the error was handled, false otherwise
-   */
-  public handleError(error: Error, context?: Record<string, any>): boolean {
-    // Convert to InfiniteContextError if it's not already
-    const icError = this.convertError(error, context);
-    
-    // Log the error
-    this.logError(icError);
-    
-    // Notify listeners
-    this.notifyListeners(icError);
-    
-    // Return whether the error is recoverable
-    return icError.recoverable;
+  return Object.fromEntries(
+    Object.entries(object)
+      .slice(0, MAX_ENTRIES)
+      .map(([key, entry]) => [key, isPrivateKey(key, entry) ? OMITTED : nested(entry)])
+  );
+}
+
+export type LogLevel = 'silent' | 'error' | 'warn';
+
+export interface ErrorHandlerConfig {
+  /** Directory for `error.log` and its rotations. No files are written without it. */
+  logDirectory?: string;
+  /** `error` logs unrecoverable errors only; `warn` (default) adds recoverable ones. */
+  level?: LogLevel;
+  /** Whether to log to stderr. Defaults to true. */
+  console?: boolean;
+}
+
+const LOG_FILE = 'error.log';
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_ROTATED_LOGS = 4;
+
+function writeStderr(line: string): void {
+  try {
+    process.stderr.write(`${line}\n`);
+  } catch {
+    // Nowhere left to report to.
   }
-  
+}
+
+/** Process-wide error handler. Use the exported `errorHandler` instance. */
+export class ErrorHandler {
+  private static instance?: ErrorHandler;
+  private errorListeners: Array<(error: InfiniteContextError) => void> = [];
+  private logDirectory?: string;
+  private level: LogLevel = 'warn';
+  private console = true;
+  private fileFailureReported = false;
+
+  private constructor() {}
+
+  public static getInstance(): ErrorHandler {
+    return (ErrorHandler.instance ??= new ErrorHandler());
+  }
+
   /**
-   * Add an error listener
-   * 
-   * @param listener - The listener function
+   * Change where errors are logged. Omitted options keep their current value.
+   *
+   * @throws ConfigurationError when the log directory cannot be written; the
+   * previous configuration then stays in effect
    */
+  public configure(config: ErrorHandlerConfig): void {
+    if (config.logDirectory !== undefined) {
+      const directory = path.resolve(config.logDirectory);
+      try {
+        fs.mkdirSync(directory, { recursive: true, mode: PRIVATE_DIR_MODE });
+        const logPath = path.join(directory, LOG_FILE);
+        fs.closeSync(fs.openSync(logPath, 'a', PRIVATE_FILE_MODE));
+        fs.chmodSync(logPath, PRIVATE_FILE_MODE);
+      } catch (error) {
+        throw new ConfigurationError(`Cannot write logs to ${directory}`, {
+          code: ErrorCodes.CONFIGURATION_INVALID,
+          cause: error,
+        });
+      }
+      this.logDirectory = directory;
+      this.fileFailureReported = false;
+    }
+    this.level = config.level ?? this.level;
+    this.console = config.console ?? this.console;
+  }
+
+  /**
+   * Stop logging to files, so the log directory can be removed. Entries are
+   * written synchronously: nothing is pending and no handle stays open.
+   */
+  public async close(): Promise<void> {
+    this.logDirectory = undefined;
+  }
+
+  /**
+   * Log an error and notify listeners. Never throws, whatever was thrown at it.
+   *
+   * @param error - The error (or other rejection value) to handle
+   * @param context - Extra details; merged into an InfiniteContextError
+   * @returns Whether the error is marked recoverable
+   */
+  public handleError(error: unknown, context?: Record<string, unknown>): boolean {
+    const converted = this.record(error, context);
+    this.notifyListeners(converted);
+    return converted.recoverable;
+  }
+
   public addErrorListener(listener: (error: InfiniteContextError) => void): void {
     this.errorListeners.push(listener);
   }
-  
-  /**
-   * Remove an error listener
-   * 
-   * @param listener - The listener function to remove
-   * @returns True if the listener was removed, false otherwise
-   */
+
+  /** @returns Whether the listener was registered */
   public removeErrorListener(listener: (error: InfiniteContextError) => void): boolean {
     const index = this.errorListeners.indexOf(listener);
-    if (index >= 0) {
-      this.errorListeners.splice(index, 1);
-      return true;
-    }
-    return false;
+    if (index < 0) return false;
+    this.errorListeners.splice(index, 1);
+    return true;
   }
-  
-  /**
-   * Convert an error to an InfiniteContextError
-   * 
-   * @param error - The error to convert
-   * @param context - Additional context for the error
-   * @returns The converted error
-   */
-  private convertError(error: Error, context?: Record<string, any>): InfiniteContextError {
-    if (error instanceof InfiniteContextError) {
-      // Add context if provided
-      if (context) {
-        error.details = { ...error.details, ...context };
-      }
-      return error;
+
+  /** Convert and log anything that was thrown. */
+  private record(error: unknown, context?: Record<string, unknown>): InfiniteContextError {
+    try {
+      const converted = this.convertError(error, context);
+      this.logError(converted);
+      return converted;
+    } catch {
+      // A proxy, or an error with throwing getters.
+      const converted = new InfiniteContextError('An error that cannot be read was thrown', {
+        code: ErrorCodes.UNKNOWN_ERROR,
+        details: context,
+        cause: error,
+      });
+      this.logError(converted);
+      return converted;
     }
-    
-    // Create a new InfiniteContextError
-    return new InfiniteContextError(error.message, {
+  }
+
+  private convertError(error: unknown, context?: Record<string, unknown>): InfiniteContextError {
+    if (error instanceof InfiniteContextError) {
+      if (!context) return error;
+      const details = { ...error.details, ...context };
+      try {
+        error.details = details;
+        return error;
+      } catch {
+        // A frozen error stays as it is: report one that inherits all the rest.
+        return Object.create(error, { details: { value: details, enumerable: true } }) as InfiniteContextError;
+      }
+    }
+    const message = isError(error)
+      ? error.message
+      : typeof error === 'string' ? error : `Non-error value thrown: ${error === null ? 'null' : typeof error}`;
+    return new InfiniteContextError(message, {
       code: ErrorCodes.UNKNOWN_ERROR,
-      details: {
-        originalError: {
-          name: error.name,
-          message: error.message,
-          stack: error.stack,
-        },
-        ...context,
-      },
-      recoverable: false,
+      details: context && { ...context },
       cause: error,
     });
   }
-  
-  /**
-   * Log an error
-   * 
-   * @param error - The error to log
-   */
+
   private logError(error: InfiniteContextError): void {
-    logger.error({
-      message: error.message,
-      code: error.code,
-      details: error.details,
-      recoverable: error.recoverable,
-      timestamp: error.timestamp,
-      stack: error.stack,
-    });
+    const level = error.recoverable ? 'warn' : 'error';
+    if (this.level === 'silent' || (this.level === 'error' && level === 'warn')) return;
+    if (!this.console && !this.logDirectory) return;
+
+    let entry: Record<string, unknown>;
+    try {
+      entry = { timestamp: error.timestamp, level, ...(sanitize(error) as Record<string, unknown>) };
+    } catch {
+      // A throwing getter or proxy in the details must not hide the error itself.
+      entry = { timestamp: error.timestamp, level, name: error.name, code: error.code, message: error.message };
+    }
+    if (this.console) {
+      const { name, code, message, details } = entry;
+      writeStderr(`infinite-context ${level}: ${name} [${code}] ${message}${details ? ` ${JSON.stringify(details)}` : ''}`);
+    }
+    this.appendToFile(`${JSON.stringify(entry)}\n`);
   }
-  
-  /**
-   * Notify error listeners
-   * 
-   * @param error - The error to notify about
-   */
+
+  private appendToFile(line: string): void {
+    if (!this.logDirectory) return;
+    const logPath = path.join(this.logDirectory, LOG_FILE);
+    try {
+      const size = fs.statSync(logPath, { throwIfNoEntry: false })?.size ?? 0;
+      if (size > 0 && size + Buffer.byteLength(line) > MAX_LOG_BYTES) {
+        this.rotate(logPath);
+      }
+      fs.appendFileSync(logPath, line, { mode: PRIVATE_FILE_MODE });
+      this.fileFailureReported = false;
+    } catch (failure) {
+      // Logging must never break the operation being reported.
+      if (!this.fileFailureReported) {
+        this.fileFailureReported = true;
+        writeStderr(`infinite-context: cannot write ${logPath}: ${isError(failure) ? failure.message : 'unknown error'}`);
+      }
+    }
+  }
+
+  private rotate(logPath: string): void {
+    const rotated = (index: number) => (index === 0 ? logPath : `${logPath}.${index}`);
+    for (let index = MAX_ROTATED_LOGS - 1; index >= 0; index--) {
+      if (fs.existsSync(rotated(index))) {
+        fs.renameSync(rotated(index), rotated(index + 1));
+      }
+    }
+  }
+
   private notifyListeners(error: InfiniteContextError): void {
-    for (const listener of this.errorListeners) {
+    const report = (failure: unknown) => void this.record(failure, { source: 'error listener' });
+    for (const listener of [...this.errorListeners]) {
       try {
-        listener(error);
-      } catch (listenerError) {
-        logger.error('Error in error listener', {
-          listenerError,
-          originalError: error,
-        });
+        // A listener may be async; its rejection must not go unhandled.
+        const result: unknown = listener(error);
+        if (types.isPromise(result)) result.catch(report);
+      } catch (failure) {
+        report(failure);
       }
     }
   }
 }
 
-// Utility function to wrap async functions with error handling
-export function withErrorHandling<T extends (...args: any[]) => Promise<any>>(
-  fn: T,
-  context?: Record<string, any>
-): (...args: Parameters<T>) => Promise<ReturnType<T>> {
-  return async (...args: Parameters<T>): Promise<ReturnType<T>> => {
+/** The process-wide error handler. */
+export const errorHandler = ErrorHandler.getInstance();
+
+/**
+ * Wrap a function so that failures are logged, then rethrown unchanged.
+ *
+ * The log names the function and how many arguments it got, never the arguments.
+ */
+export function withErrorHandling<This, Args extends unknown[], Result>(
+  fn: (this: This, ...args: Args) => Result,
+  context?: Record<string, unknown>
+): (this: This, ...args: Args) => Promise<Awaited<Result>> {
+  return async function (this: This, ...args: Args): Promise<Awaited<Result>> {
     try {
-      return await fn(...args);
+      return await fn.apply(this, args);
     } catch (error) {
-      const errorHandler = ErrorHandler.getInstance();
-      const handled = errorHandler.handleError(error as Error, {
-        functionName: fn.name,
-        arguments: args,
-        ...context,
-      });
-      
-      if (handled) {
-        // If the error is recoverable, return a default value
-        return undefined as unknown as ReturnType<T>;
-      }
-      
-      // Re-throw the error
+      errorHandler.handleError(error, { functionName: fn.name, argumentCount: args.length, ...context });
       throw error;
     }
   };
 }
-
-// Export the singleton instance
-export const errorHandler = ErrorHandler.getInstance();
